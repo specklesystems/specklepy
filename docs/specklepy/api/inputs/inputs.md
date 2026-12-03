@@ -4,6 +4,8 @@
 
 ::: specklepy.api.inputs.CreateModelInput
 
+::: specklepy.api.inputs.DocumentCreateModelInput
+
 ::: specklepy.api.inputs.UpdateModelInput
 
 ::: specklepy.api.inputs.CreateVersionInput

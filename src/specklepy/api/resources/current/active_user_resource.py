@@ -130,7 +130,9 @@ class ActiveUserResource(ResourceBase):
         request.variable_values = {
             "limit": limit,
             "cursor": cursor,
-            "filter": filter.model_dump(warnings="error", by_alias=True)
+            "filter": filter.model_dump(
+                warnings="error", by_alias=True, exclude_none=True
+            )
             if filter
             else None,
         }
@@ -385,7 +387,9 @@ class ActiveUserResource(ResourceBase):
         request.variable_values = {
             "limit": limit,
             "cursor": cursor,
-            "filter": filter.model_dump(warnings="error", by_alias=True)
+            "filter": filter.model_dump(
+                warnings="error", by_alias=True, exclude_none=True
+            )
             if filter
             else None,
         }
