@@ -8,6 +8,7 @@ from specklepy.api.inputs.file_import_inputs import (
 from specklepy.api.inputs.model_inputs import (
     CreateModelInput,
     DeleteModelInput,
+    DocumentCreateModelInput,
     ModelVersionsFilter,
     UpdateModelInput,
 )
@@ -36,6 +37,7 @@ __all__ = [
     "GenerateFileUploadUrlInput",
     "CreateModelInput",
     "DeleteModelInput",
+    "DocumentCreateModelInput",
     "UpdateModelInput",
     "ModelVersionsFilter",
     "ProjectCreateInput",
