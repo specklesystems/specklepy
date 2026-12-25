@@ -331,7 +331,7 @@ def _get_property_units(prop: entity_instance, value: Any) -> str | None:
     # project's unit would be a wrong one here.
     if unit is None or not unit.is_a("IfcNamedUnit") or not unit.Name:
         return None
-    # The case of a unit outside SI can matter: mW is not MW.
+    # An IfcContextDependentUnit has a name of the file's own, whose case can matter.
     if unit.is_a("IfcContextDependentUnit"):
         return unit.Name
     return _format_unit_name(unit)

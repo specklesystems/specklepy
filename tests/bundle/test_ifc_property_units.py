@@ -152,6 +152,13 @@ def test_properties_called_name_and_value_are_still_written():
     assert properties == {"name": "N", "value": 12.0}
 
 
+def test_a_property_called_value_alone_keeps_its_unit():
+    single = "#10=IFCPROPERTYSINGLEVALUE('value',$,IFCLENGTHMEASURE(12.),$);"
+    assert _properties_of_step(PROJECT + METRES + SET + single) == {
+        "value": {"name": "value", "value": 12.0, "units": "Metre"}
+    }
+
+
 def test_a_derived_unit_with_a_name_gives_no_unit():
     properties = _properties_of_step(
         PROJECT + METRES + SET + "#10=IFCPROPERTYSINGLEVALUE('U',$,IFCREAL(0.2),#11);"
