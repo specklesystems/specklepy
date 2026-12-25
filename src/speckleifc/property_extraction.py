@@ -3,7 +3,11 @@ from typing import Any, Tuple
 
 from ifcopenshell.entity_instance import entity_instance
 from ifcopenshell.util.element import get_type
-from ifcopenshell.util.unit import get_full_unit_name, get_project_unit
+from ifcopenshell.util.unit import (
+    get_full_unit_name,
+    get_measure_unit_type,
+    get_project_unit,
+)
 
 UNIT_MAPPING = {
     "IfcQuantityLength": "LENGTHUNIT",
@@ -278,7 +282,11 @@ def _get_properties(properties: entity_instance) -> dict[str, Any]:
         if prop.is_a("IfcPropertySingleValue"):
             val = prop.NominalValue
             if val is not None:
-                result[name] = val.wrappedValue if hasattr(val, "wrappedValue") else val
+                value = val.wrappedValue if hasattr(val, "wrappedValue") else val
+                units = _get_property_units(prop, value)
+                result[name] = (
+                    {"name": name, "value": value, "units": units} if units else value
+                )
         elif prop.is_a("IfcPropertyListValue"):
             values = getattr(prop, "ListValues", None)
             if values:
@@ -295,6 +303,29 @@ def _get_properties(properties: entity_instance) -> dict[str, Any]:
         # elif prop.is_a("IfcPropertyTableValue"):
         #     properties[name] = #not sure if we want to support these...
     return result
+
+
+def _get_property_units(prop: entity_instance, value: Any) -> str | None:
+    """The unit of a single value: its own, else the project's for its measure type."""
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return None
+
+    unit = getattr(prop, "Unit", None)
+    if unit is None:
+        unit_type = get_measure_unit_type(prop.NominalValue.is_a())
+        # IfcNumericMeasure is a plain number, which ifcopenshell calls USERDEFINED.
+        if unit_type == "USERDEFINED":
+            return None
+        unit = get_project_unit(prop.file, unit_type, use_cache=True)
+
+    # An IfcDerivedUnit has no name. The project's unit would be a wrong one here.
+    if not getattr(unit, "Name", None):
+        return None
+    return _format_unit_name(unit)
+
+
+def _format_unit_name(unit: entity_instance) -> str:
+    return get_full_unit_name(unit).replace("_", " ").title()
 
 
 def _get_quantities(
@@ -351,9 +382,7 @@ def _get_unit_info(
     # IfcDerivedUnit has no Name; fall back to the project unit for those
     if unit and getattr(unit, "Name", None):
         # Quantity has its own unit
-        unit_name = get_full_unit_name(unit)
-        formatted_unit_name = unit_name.replace("_", " ").title() if unit_name else ""
-        return {"units": formatted_unit_name}
+        return {"units": _format_unit_name(unit)}
 
     else:
         # Fall back to project unit based on quantity type
@@ -366,8 +395,4 @@ def _get_unit_info(
         if not project_unit:
             return {}
 
-        # Get unit name and format
-        unit_name = get_full_unit_name(project_unit)
-        formatted_unit_name = unit_name.replace("_", " ").title() if unit_name else ""
-
-        return {"units": formatted_unit_name}
+        return {"units": _format_unit_name(project_unit)}
