@@ -1,14 +1,12 @@
 import math
 from typing import Any, Tuple
 
-from ifcopenshell import file
 from ifcopenshell.entity_instance import entity_instance
 from ifcopenshell.util.element import get_type
 from ifcopenshell.util.unit import (
     get_full_unit_name,
     get_measure_unit_type,
     get_project_unit,
-    get_unit_assignment,
 )
 
 UNIT_MAPPING = {
@@ -21,8 +19,11 @@ UNIT_MAPPING = {
 }
 
 
-def extract_properties(element: entity_instance) -> dict[str, object]:
-    (psets, qtos) = _get_ifc_object_properties(element)
+def extract_properties(
+    element: entity_instance, property_units: bool = False
+) -> dict[str, object]:
+    """With ``property_units``, a number that has a unit is ``{name, value, units}``."""
+    (psets, qtos) = _get_ifc_object_properties(element, property_units)
 
     properties: dict[str, object] = {
         "Attributes": _get_attributes(element),
@@ -36,6 +37,7 @@ def extract_properties(element: entity_instance) -> dict[str, object]:
     if ifc_type is not None:
         properties["Element Type Property Sets"] = _get_ifc_element_type_properties(
             ifc_type,
+            property_units,
         )
         properties["Element Type Attributes"] = _get_attributes(
             ifc_type,
@@ -222,18 +224,22 @@ def _get_attributes(element: entity_instance) -> dict[str, object]:
     return element.get_info(True, False, scalar_only=True)
 
 
-def _get_ifc_element_type_properties(element: entity_instance) -> dict[str, object]:
+def _get_ifc_element_type_properties(
+    element: entity_instance, property_units: bool
+) -> dict[str, object]:
     result: dict[str, object] = {}
     for definition in element.HasPropertySets or []:
         if not definition.is_a("IfcPropertySet"):
             continue
 
-        result[definition.Name] = _get_properties(definition.HasProperties)
+        result[definition.Name] = _get_properties(
+            definition.HasProperties, property_units
+        )
     return result
 
 
 def _get_ifc_object_properties(
-    element: entity_instance,
+    element: entity_instance, property_units: bool
 ) -> Tuple[dict[str, object], dict[str, object]]:
     psets: dict[str, object] = {}
     qtos: dict[str, object] = {}
@@ -249,7 +255,7 @@ def _get_ifc_object_properties(
         try:
             if definition.is_a("IfcPropertySet"):
                 set_name = definition.Name
-                properties = _get_properties(definition.HasProperties)
+                properties = _get_properties(definition.HasProperties, property_units)
 
                 if properties:
                     psets[set_name] = properties
@@ -269,7 +275,9 @@ def _get_ifc_object_properties(
     return (psets, qtos)
 
 
-def _get_properties(properties: entity_instance) -> dict[str, Any]:
+def _get_properties(
+    properties: entity_instance, property_units: bool
+) -> dict[str, Any]:
     """
     There already exists a canonical way to get properties
     `ifcopenshell.util.element.get_properties` but it's very verbose
@@ -285,7 +293,7 @@ def _get_properties(properties: entity_instance) -> dict[str, Any]:
             val = prop.NominalValue
             if val is not None:
                 value = val.wrappedValue if hasattr(val, "wrappedValue") else val
-                units = _get_property_units(prop, value)
+                units = _get_property_units(prop, value) if property_units else None
                 result[name] = (
                     {"name": name, "value": value, "units": units} if units else value
                 )
@@ -313,19 +321,24 @@ def _get_properties(properties: entity_instance) -> dict[str, Any]:
 
 
 def _get_property_units(prop: entity_instance, value: Any) -> str | None:
-    """The unit of a single value: its own, else the project's for its measure type."""
     if isinstance(value, bool) or not isinstance(value, int | float):
         return None
+    try:
+        return _read_property_units(prop)
+    except (AttributeError, LookupError, TypeError):
+        # Whatever a malformed file holds in place of a unit must not cost the value.
+        return None
 
-    unit = getattr(prop, "Unit", None)
+
+def _read_property_units(prop: entity_instance) -> str | None:
+    """The unit of a single value: its own, else the project's for its measure type."""
+    unit = prop.Unit
     if unit is None:
-        # A malformed file can hold a bare number, which has no measure type.
-        measure = getattr(prop.NominalValue, "is_a", None)
-        unit_type = get_measure_unit_type(measure()) if measure else None
+        unit_type = get_measure_unit_type(prop.NominalValue.is_a())
         # IfcNumericMeasure is a plain number, which ifcopenshell calls USERDEFINED.
         if unit_type in (None, "USERDEFINED"):
             return None
-        unit = _get_project_unit(prop.file, unit_type)
+        unit = get_project_unit(prop.file, unit_type, use_cache=True)
 
     # Other than an IfcNamedUnit, a derived unit or a currency has no name in IFC4. The
     # project's unit would be a wrong one here.
@@ -333,17 +346,8 @@ def _get_property_units(prop: entity_instance, value: Any) -> str | None:
         return None
     # An IfcContextDependentUnit has a name of the file's own, whose case can matter.
     if unit.is_a("IfcContextDependentUnit"):
-        return unit.Name
+        return unit.Name if isinstance(unit.Name, str) else None
     return _format_unit_name(unit)
-
-
-def _get_project_unit(ifc_file: file, unit_type: str) -> entity_instance | None:
-    if not ifc_file.units:
-        assignment = get_unit_assignment(ifc_file)
-        # ifcopenshell fails on an assignment without units.
-        if assignment is None or not assignment.Units:
-            return None
-    return get_project_unit(ifc_file, unit_type, use_cache=True)
 
 
 def _format_unit_name(unit: entity_instance) -> str:

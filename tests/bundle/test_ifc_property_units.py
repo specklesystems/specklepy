@@ -128,14 +128,14 @@ def test_a_property_keeps_its_value_and_gets_its_unit(rows, name):
         assert text == value
 
 
-def _properties_of_step(step: str, schema: str = "IFC4") -> dict:
+def _properties_of_step(step: str, schema: str = "IFC4", units: bool = True) -> dict:
     """The properties in a file of a project (#1) and a set (#9), as STEP text."""
     f = ifcopenshell.file.from_string(
         "ISO-10303-21;HEADER;FILE_DESCRIPTION((''),'2;1');"
         "FILE_NAME('','',(''),(''),'','','');"
         f"FILE_SCHEMA(('{schema}'));ENDSEC;DATA;{step}ENDSEC;END-ISO-10303-21;"
     )
-    return _get_properties(f.by_id(9).HasProperties)
+    return _get_properties(f.by_id(9).HasProperties, units)
 
 
 PROJECT = "#1=IFCPROJECT('0YvctVUKr0kugbFTf53O9L',$,$,$,$,$,$,$,#2);"
@@ -177,6 +177,30 @@ def test_a_derived_unit_with_a_name_gives_no_unit():
 def test_a_malformed_file_is_still_imported(units, value):
     single = f"#10=IFCPROPERTYSINGLEVALUE('Length',$,{value},$);"
     assert _properties_of_step(PROJECT + units + SET + single) == {"Length": 12.25}
+
+
+@pytest.mark.parametrize(
+    "unit",
+    [
+        "'mm'",
+        "12.",
+        "#1",
+        "#11);#11=IFCSIUNIT(*,.LENGTHUNIT.,3.,.METRE.",
+        "#11);#11=IFCCONVERSIONBASEDUNIT($,.LENGTHUNIT.,3.,$",
+        "#11);#11=IFCCONTEXTDEPENDENTUNIT($,.USERDEFINED.,3.",
+    ],
+    ids=["text", "number", "another entity", "prefix", "name", "own name"],
+)
+def test_a_malformed_unit_costs_only_the_unit(unit):
+    single = f"#10=IFCPROPERTYSINGLEVALUE('Length',$,IFCREAL(12.25),{unit});"
+    assert _properties_of_step(PROJECT + METRES + SET + single) == {"Length": 12.25}
+
+
+def test_other_callers_get_plain_numbers_unless_they_ask():
+    single = "#10=IFCPROPERTYSINGLEVALUE('Length',$,IFCLENGTHMEASURE(12.25),$);"
+    step = PROJECT + METRES + SET + single
+    assert _properties_of_step(step, units=False) == {"Length": 12.25}
+    assert _properties_of_step(step)["Length"]["units"] == "Metre"
 
 
 def test_a_property_of_the_type_gets_its_unit(rows):
