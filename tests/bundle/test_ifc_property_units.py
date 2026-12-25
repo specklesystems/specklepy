@@ -14,7 +14,10 @@ import ifcopenshell.api as api  # noqa: E402
 
 from speckleifc.ifc_geometry_processing import open_ifc  # noqa: E402
 from speckleifc.importer import ImportJob  # noqa: E402
-from speckleifc.property_extraction import _get_properties  # noqa: E402
+from speckleifc.property_extraction import (  # noqa: E402
+    _get_properties,
+    extract_properties,
+)
 
 FIXTURE = Path(__file__).parent / "fixtures" / "cube_with_distribution_system.ifc"
 CUBE_GUID = "18CFESN5fCsuplarC$2Ulg"
@@ -128,14 +131,17 @@ def test_a_property_keeps_its_value_and_gets_its_unit(rows, name):
         assert text == value
 
 
-def _properties_of_step(step: str, schema: str = "IFC4", units: bool = True) -> dict:
-    """The properties in a file of a project (#1) and a set (#9), as STEP text."""
-    f = ifcopenshell.file.from_string(
+def _file_of_step(step: str, schema: str = "IFC4"):
+    return ifcopenshell.file.from_string(
         "ISO-10303-21;HEADER;FILE_DESCRIPTION((''),'2;1');"
         "FILE_NAME('','',(''),(''),'','','');"
         f"FILE_SCHEMA(('{schema}'));ENDSEC;DATA;{step}ENDSEC;END-ISO-10303-21;"
     )
-    return _get_properties(f.by_id(9).HasProperties, units)
+
+
+def _properties_of_step(step: str, schema: str = "IFC4") -> dict:
+    """The properties of the set #9 in a file, as STEP text."""
+    return _get_properties(_file_of_step(step, schema).by_id(9).HasProperties, True)
 
 
 PROJECT = "#1=IFCPROJECT('0YvctVUKr0kugbFTf53O9L',$,$,$,$,$,$,$,#2);"
@@ -171,12 +177,16 @@ def test_a_derived_unit_with_a_name_gives_no_unit():
 
 @pytest.mark.parametrize(
     ("units", "value"),
-    [(METRES, "12.25"), ("#2=IFCUNITASSIGNMENT($);", "IFCLENGTHMEASURE(12.25)")],
-    ids=["a value without a type", "a project without units"],
+    [
+        (PROJECT + METRES, "12.25"),
+        (PROJECT + "#2=IFCUNITASSIGNMENT($);", "IFCLENGTHMEASURE(12.25)"),
+        ("", "IFCLENGTHMEASURE(12.25)"),
+    ],
+    ids=["a value without a type", "a project without units", "no project"],
 )
-def test_a_malformed_file_is_still_imported(units, value):
+def test_a_value_is_read_from_a_malformed_file(units, value):
     single = f"#10=IFCPROPERTYSINGLEVALUE('Length',$,{value},$);"
-    assert _properties_of_step(PROJECT + units + SET + single) == {"Length": 12.25}
+    assert _properties_of_step(units + SET + single) == {"Length": 12.25}
 
 
 @pytest.mark.parametrize(
@@ -186,10 +196,11 @@ def test_a_malformed_file_is_still_imported(units, value):
         "12.",
         "#1",
         "#11);#11=IFCSIUNIT(*,.LENGTHUNIT.,3.,.METRE.",
+        "#11);#11=IFCSIUNIT(*,.LENGTHUNIT.,.MILLI.",
         "#11);#11=IFCCONVERSIONBASEDUNIT($,.LENGTHUNIT.,3.,$",
         "#11);#11=IFCCONTEXTDEPENDENTUNIT($,.USERDEFINED.,3.",
     ],
-    ids=["text", "number", "another entity", "prefix", "name", "own name"],
+    ids=["text", "number", "another entity", "prefix", "too short", "name", "own name"],
 )
 def test_a_malformed_unit_costs_only_the_unit(unit):
     single = f"#10=IFCPROPERTYSINGLEVALUE('Length',$,IFCREAL(12.25),{unit});"
@@ -197,10 +208,16 @@ def test_a_malformed_unit_costs_only_the_unit(unit):
 
 
 def test_other_callers_get_plain_numbers_unless_they_ask():
-    single = "#10=IFCPROPERTYSINGLEVALUE('Length',$,IFCLENGTHMEASURE(12.25),$);"
-    step = PROJECT + METRES + SET + single
-    assert _properties_of_step(step, units=False) == {"Length": 12.25}
-    assert _properties_of_step(step)["Length"]["units"] == "Metre"
+    f = _file_of_step(
+        PROJECT + METRES + SET + "#10="
+        "IFCPROPERTYSINGLEVALUE('Length',$,IFCLENGTHMEASURE(12.25),$);"
+        "#20=IFCWALL('0YvctVUKr0kugbFTf53O9N',$,$,$,$,$,$,$,$);"
+        "#21=IFCRELDEFINESBYPROPERTIES('0YvctVUKr0kugbFTf53O9P',$,$,$,(#20),#9);"
+    )
+    plain = extract_properties(f.by_id(20))["Property Sets"]["Stock"]
+    asked = extract_properties(f.by_id(20), property_units=True)["Property Sets"]
+    assert plain == {"Length": 12.25}
+    assert asked["Stock"]["Length"]["units"] == "Metre"
 
 
 def test_a_property_of_the_type_gets_its_unit(rows):

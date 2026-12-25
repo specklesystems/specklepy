@@ -325,7 +325,7 @@ def _get_property_units(prop: entity_instance, value: Any) -> str | None:
         return None
     try:
         return _read_property_units(prop)
-    except (AttributeError, LookupError, TypeError):
+    except (AttributeError, LookupError, RuntimeError, TypeError):
         # Whatever a malformed file holds in place of a unit must not cost the value.
         return None
 
