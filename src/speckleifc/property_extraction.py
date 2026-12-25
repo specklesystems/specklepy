@@ -1,12 +1,14 @@
 import math
 from typing import Any, Tuple
 
+from ifcopenshell import file
 from ifcopenshell.entity_instance import entity_instance
 from ifcopenshell.util.element import get_type
 from ifcopenshell.util.unit import (
     get_full_unit_name,
     get_measure_unit_type,
     get_project_unit,
+    get_unit_assignment,
 )
 
 UNIT_MAPPING = {
@@ -302,6 +304,11 @@ def _get_properties(properties: entity_instance) -> dict[str, Any]:
 
         # elif prop.is_a("IfcPropertyTableValue"):
         #     properties[name] = #not sure if we want to support these...
+
+    # The bundle reads a dict of both `name` and `value` as one value with its unit, and
+    # would drop a `value` that is such a dict itself.
+    if "name" in result and isinstance(result.get("value"), dict):
+        result["value"] = result["value"]["value"]
     return result
 
 
@@ -312,16 +319,31 @@ def _get_property_units(prop: entity_instance, value: Any) -> str | None:
 
     unit = getattr(prop, "Unit", None)
     if unit is None:
-        unit_type = get_measure_unit_type(prop.NominalValue.is_a())
+        # A malformed file can hold a bare number, which has no measure type.
+        measure = getattr(prop.NominalValue, "is_a", None)
+        unit_type = get_measure_unit_type(measure()) if measure else None
         # IfcNumericMeasure is a plain number, which ifcopenshell calls USERDEFINED.
-        if unit_type == "USERDEFINED":
+        if unit_type in (None, "USERDEFINED"):
             return None
-        unit = get_project_unit(prop.file, unit_type, use_cache=True)
+        unit = _get_project_unit(prop.file, unit_type)
 
-    # An IfcDerivedUnit has no name. The project's unit would be a wrong one here.
-    if not getattr(unit, "Name", None):
+    # Other than an IfcNamedUnit, a derived unit or a currency has no name in IFC4. The
+    # project's unit would be a wrong one here.
+    if unit is None or not unit.is_a("IfcNamedUnit") or not unit.Name:
         return None
+    # The case of a unit outside SI can matter: mW is not MW.
+    if unit.is_a("IfcContextDependentUnit"):
+        return unit.Name
     return _format_unit_name(unit)
+
+
+def _get_project_unit(ifc_file: file, unit_type: str) -> entity_instance | None:
+    if not ifc_file.units:
+        assignment = get_unit_assignment(ifc_file)
+        # ifcopenshell fails on an assignment without units.
+        if assignment is None or not assignment.Units:
+            return None
+    return get_project_unit(ifc_file, unit_type, use_cache=True)
 
 
 def _format_unit_name(unit: entity_instance) -> str:

@@ -8,10 +8,13 @@ from pathlib import Path
 import duckdb
 import pytest
 
-api = pytest.importorskip("ifcopenshell.api")  # requires the [speckleifc] extra
+ifcopenshell = pytest.importorskip("ifcopenshell")  # requires the [speckleifc] extra
+
+import ifcopenshell.api as api  # noqa: E402
 
 from speckleifc.ifc_geometry_processing import open_ifc  # noqa: E402
 from speckleifc.importer import ImportJob  # noqa: E402
+from speckleifc.property_extraction import _get_properties  # noqa: E402
 
 FIXTURE = Path(__file__).parent / "fixtures" / "cube_with_distribution_system.ifc"
 CUBE_GUID = "18CFESN5fCsuplarC$2Ulg"
@@ -62,7 +65,7 @@ def _units(f) -> dict:
 PROPERTIES = {
     "own unit": ("IfcReal", 10.5, "foot", "Foot"),
     "own unit beats the project's": ("IfcLengthMeasure", 10.5, "foot", "Foot"),
-    "unit outside SI": ("IfcReal", 4.0, "flow", "Cubic Feet Per Minute"),
+    "unit outside SI": ("IfcReal", 4.0, "flow", "Cubic feet per minute"),
     "whole number": ("IfcInteger", 4, "foot", "Foot"),
     "project length": ("IfcLengthMeasure", 1500.0, None, "Millimetre"),
     "project positive length": ("IfcPositiveLengthMeasure", 9.0, None, "Millimetre"),
@@ -123,6 +126,50 @@ def test_a_property_keeps_its_value_and_gets_its_unit(rows, name):
         assert math.isclose(number, value)
     elif isinstance(value, str):
         assert text == value
+
+
+def _properties_of_step(step: str, schema: str = "IFC4") -> dict:
+    """The properties in a file of a project (#1) and a set (#9), as STEP text."""
+    f = ifcopenshell.file.from_string(
+        "ISO-10303-21;HEADER;FILE_DESCRIPTION((''),'2;1');"
+        "FILE_NAME('','',(''),(''),'','','');"
+        f"FILE_SCHEMA(('{schema}'));ENDSEC;DATA;{step}ENDSEC;END-ISO-10303-21;"
+    )
+    return _get_properties(f.by_id(9).HasProperties)
+
+
+PROJECT = "#1=IFCPROJECT('0YvctVUKr0kugbFTf53O9L',$,$,$,$,$,$,$,#2);"
+METRES = "#2=IFCUNITASSIGNMENT((#3));#3=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);"
+SET = "#9=IFCPROPERTYSET('0YvctVUKr0kugbFTf53O9M',$,'Stock',$,(#10));"
+
+
+def test_properties_called_name_and_value_are_still_written():
+    properties = _properties_of_step(
+        PROJECT + METRES + SET.replace("#10", "#10,#11") + "#10="
+        "IFCPROPERTYSINGLEVALUE('name',$,IFCLABEL('N'),$);"
+        "#11=IFCPROPERTYSINGLEVALUE('value',$,IFCLENGTHMEASURE(12.),$);"
+    )
+    assert properties == {"name": "N", "value": 12.0}
+
+
+def test_a_derived_unit_with_a_name_gives_no_unit():
+    properties = _properties_of_step(
+        PROJECT + METRES + SET + "#10=IFCPROPERTYSINGLEVALUE('U',$,IFCREAL(0.2),#11);"
+        "#11=IFCDERIVEDUNIT((#12),.THERMALTRANSMITTANCEUNIT.,$,'mW/m2K');"
+        "#12=IFCDERIVEDUNITELEMENT(#3,-2);",
+        "IFC4X3_ADD2",
+    )
+    assert properties == {"U": 0.2}
+
+
+@pytest.mark.parametrize(
+    ("units", "value"),
+    [(METRES, "12.25"), ("#2=IFCUNITASSIGNMENT($);", "IFCLENGTHMEASURE(12.25)")],
+    ids=["a value without a type", "a project without units"],
+)
+def test_a_malformed_file_is_still_imported(units, value):
+    single = f"#10=IFCPROPERTYSINGLEVALUE('Length',$,{value},$);"
+    assert _properties_of_step(PROJECT + units + SET + single) == {"Length": 12.25}
 
 
 def test_a_property_of_the_type_gets_its_unit(rows):
