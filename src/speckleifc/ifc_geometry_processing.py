@@ -122,13 +122,19 @@ def create_geometry_iterator(
     ifc_settings = _create_iterator_settings()
     if context_ids:
         ifc_settings.set("context-ids", context_ids)
+    # An opening's void is cut from its host's geometry regardless of this filter;
+    # the opening's own solid is never something we want to display.
+    exclude: list[str] | list[entity_instance] = ["IfcOpeningElement"]
+    # ENG-12391: the iterator waits forever on a product without a GlobalId. It takes
+    # classes or instances, not both.
+    without_guid = [p for p in ifc_file.by_type("IfcProduct") if p.GlobalId is None]
+    if without_guid:
+        exclude = [*ifc_file.by_type("IfcOpeningElement"), *without_guid]
     return iterator(
         ifc_settings,
         ifc_file,
         multiprocessing.cpu_count(),
-        # An opening's void is cut from its host's geometry regardless of this filter;
-        # the opening's own solid is never something we want to display.
-        exclude=["IfcOpeningElement"],
+        exclude=exclude,
         geometry_library=GEOMETRY_LIBRARY,  # type: ignore
     )
 
