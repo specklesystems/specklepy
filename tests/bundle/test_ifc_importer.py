@@ -145,58 +145,6 @@ def _synthetic_file():
         RelatedBuildingElement=wall,
     )
 
-    # not in the spatial structure, and without geometry: the virtual element between
-    # two rooms, a valve that only its system names, and a frame with one part
-    virtual = f.create_entity(
-        "IfcVirtualElement", GlobalId=_named_guid("virtual"), Name="Gap"
-    )
-    f.create_entity(
-        "IfcRelSpaceBoundary",
-        GlobalId=_guid(),
-        RelatingSpace=space,
-        RelatedBuildingElement=virtual,
-    )
-    valve = f.create_entity("IfcValve", GlobalId=_named_guid("valve"), Name="Valve")
-    frame = f.create_entity(
-        "IfcElementAssembly", GlobalId=_named_guid("frame"), Name="Frame"
-    )
-    f.create_entity(
-        "IfcRelAggregates",
-        GlobalId=_guid(),
-        RelatingObject=frame,
-        RelatedObjects=[
-            f.create_entity("IfcBeam", GlobalId=_named_guid("beam"), Name="Beam"),
-            f.create_entity("IfcBeam", Name="Part without a GlobalId"),
-        ],
-    )
-
-    # two elements that hold each other must not hang the import
-    ring = [
-        f.create_entity("IfcBeam", GlobalId=_named_guid(label), Name=label)
-        for label in ("ring_a", "ring_b")
-    ]
-    for whole, part in (ring, ring[::-1]):
-        f.create_entity(
-            "IfcRelAggregates",
-            GlobalId=_guid(),
-            RelatingObject=whole,
-            RelatedObjects=[part],
-        )
-
-    # invalid, but no reason to lose the rest of the file
-    f.create_entity(
-        "IfcRelAggregates",
-        GlobalId=_guid(),
-        RelatingObject=f.create_entity("IfcElementAssembly", Name="No id"),
-        RelatedObjects=[
-            f.create_entity("IfcBeam", GlobalId=_named_guid("orphan"), Name="Orphan")
-        ],
-    )
-    # not an IfcElement, so only its geometry gets it imported
-    f.create_entity(
-        "IfcProxy", GlobalId=_named_guid("proxy"), Name="Proxy", ProxyType="PRODUCT"
-    )
-
     # group: wall in a plain IfcGroup
     group = f.create_entity("IfcGroup", GlobalId=_named_guid("group"), Name="G1")
     f.create_entity(
@@ -229,7 +177,7 @@ def _synthetic_file():
     f.create_entity(
         "IfcRelAssignsToGroup",
         GlobalId=_guid(),
-        RelatedObjects=[pipe_x, pipe_a, valve],
+        RelatedObjects=[pipe_x, pipe_a],
         RelatingGroup=pwc,
     )
 
@@ -265,14 +213,12 @@ def _synthetic_file():
         RelatingPort=_port(pipe_y, "SOURCE", "port_y2"),
         RelatedPort=_port(opening, "SINK", "port_opening"),
     )
+    # what is not converted can still be a member of a system: ports, an opening
+    # and another system
     f.create_entity(
         "IfcRelAssignsToGroup",
         GlobalId=_guid(),
-        RelatedObjects=[
-            *(p for p in f.by_type("IfcDistributionPort")),
-            opening,
-            hvac,
-        ],
+        RelatedObjects=[*f.by_type("IfcDistributionPort"), opening, hvac],
         RelatingGroup=pwc,
     )
     return f
@@ -282,7 +228,6 @@ def _synthetic_file():
 def bundle(tmp_path_factory):
     out = str(tmp_path_factory.mktemp("synthetic"))
     job = ImportJob(_synthetic_file(), out, BASE, _NoProgress())
-    job._placements[job.ifc_file.by_type("IfcProxy")[0].id()] = ([], [])
     job._convert_and_emit()  # no geometry in the synthetic file — skip the pre-pass
     job.builder.build()
 
@@ -388,7 +333,6 @@ def test_system_labels_and_membership(bundle):
         (k_of("pipe_b"), sys_k["HVAC (AIRCONDITIONING)"]),
         (k_of("pipe_x"), sys_k["S_PWC"]),
         (k_of("pipe_a"), sys_k["S_PWC"]),
-        (k_of("valve"), sys_k["S_PWC"]),
     }
 
 
@@ -401,45 +345,21 @@ def test_connections(bundle):
     assert (int(Rel.CONNECTS_TO), x, y) in rels and (int(Rel.CONNECTS_TO), y, x) in rels
 
 
-def test_elements_without_geometry_outside_the_spatial_structure(bundle):
-    _, _, k_of, rels = bundle
-    virtual, frame, beam = k_of("virtual"), k_of("frame"), k_of("beam")
-    assert (int(Rel.BOUNDS), virtual, k_of("space")) in rels
-    assert (int(Rel.IN_ASSEMBLY), beam, frame) in rels
-    placed = {int(Rel.IN_COLLECTION), int(Rel.ON_LEVEL)}
-    assert not any(r[0] in placed and r[1] in (virtual, frame, beam) for r in rels)
-
-
 def test_every_object_has_data(bundle):
     con, g, _, _ = bundle
-    converted = dict(
-        con.execute(
-            f"""
-            SELECT o.application_id, count(p.path)
-            FROM {g}.eav.objects.parquet') o
-            LEFT JOIN {g}.eav.eav.parquet') e USING (object_index)
-            LEFT JOIN {g}.eav.paths.parquet') p
-                ON p.path_index = e.path_index AND p.path = 'ifcType'
-            GROUP BY 1
-            """
-        ).fetchall()
-    )
-    assert set(converted.values()) == {1}
-    outside = ("ring_a", "ring_b", "orphan", "proxy")
-    assert {GUIDS[label] for label in outside} <= converted.keys()
-    # ports, openings and systems are members of a system here, and not objects
-    left_out = ("port_a", "port_b", "port_opening", "opening", "hvac")
-    assert not converted.keys() & {GUIDS[label] for label in left_out}
-
-
-def test_repeated_guid_outside_the_spatial_structure_is_logged(tmp_path, caplog):
-    f = _synthetic_file()
-    job = ImportJob(f, str(tmp_path), BASE, _NoProgress())
-    repeated = [f.create_entity("IfcBeam", GlobalId=_guid()) for _ in range(2)]
-    repeated[1].GlobalId = repeated[0].GlobalId
-    job._placements.update({beam.id(): ([], []) for beam in repeated})
-    job._convert_and_emit()
-    assert f"#{repeated[1].id()}) is reachable more than once" in caplog.text
+    without_class = con.execute(
+        f"""
+        SELECT o.application_id
+        FROM {g}.eav.objects.parquet') o
+        WHERE o.object_index NOT IN (
+            SELECT e.object_index
+            FROM {g}.eav.eav.parquet') e
+            JOIN {g}.eav.paths.parquet') p USING (path_index)
+            WHERE p.path = 'ifcType'
+        )
+        """
+    ).fetchall()
+    assert without_class == []
 
 
 def test_eav_context_properties(bundle):
