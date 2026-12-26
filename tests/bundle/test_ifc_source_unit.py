@@ -103,3 +103,13 @@ def test_a_file_without_a_length_unit_is_imported_without_one(tmp_path, caplog):
     _set_length_unit(f, None)
     assert _import(f, tmp_path)[0] == {}
     assert "no known length unit" in caplog.text
+
+
+def test_of_two_length_units_the_one_of_the_geometry_is_stored(tmp_path):
+    f = open_ifc(str(FIXTURE))
+    foot = _of_size(f, "FOOT", 0.3048)
+    millimetre = f.create_entity(
+        "IfcSIUnit", UnitType="LENGTHUNIT", Name="METRE", Prefix="MILLI"
+    )
+    f.by_type("IfcUnitAssignment")[0].Units = [millimetre, foot]
+    assert _import(f, tmp_path)[0] == {"sourceFile.units": "ft"}

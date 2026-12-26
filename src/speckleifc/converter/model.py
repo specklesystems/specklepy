@@ -63,7 +63,8 @@ def emit_source_unit(ifc_file: file, builder: BundleBuilder) -> None:
     """Geometry is stored in metres, but elevations and lengths keep the source's
     numbers, which only this unit explains (ENG-12457)."""
     try:
-        unit = get_project_unit(ifc_file, "LENGTHUNIT")
+        # Of several units, which IFC forbids, the cache has the one of the geometry.
+        unit = get_project_unit(ifc_file, "LENGTHUNIT", use_cache=True)
         name, metres = _name_and_size(unit) if unit else (None, None)
     except Exception:
         logger.warning("Failed to read the length unit", exc_info=True)
