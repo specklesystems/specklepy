@@ -16,15 +16,22 @@ class _Axis(NamedTuple):
     """step id, or None in a malformed file"""
 
 
+def _is_a(value: object, ifc_class: str) -> bool:
+    """A malformed file can have any value in the place of an entity."""
+    return isinstance(value, entity_instance) and value.is_a(ifc_class)
+
+
 def _axes(grid: entity_instance) -> list[_Axis]:
     axes: dict[tuple[str, int], _Axis] = {}
     for direction in ("U", "V", "W"):
-        listed = getattr(grid, f"{direction}Axes") or ()
+        listed = getattr(grid, f"{direction}Axes")
+        if not isinstance(listed, tuple):
+            continue
         for position, axis in enumerate(listed, start=1):
-            if not axis.is_a("IfcGridAxis"):
+            if not _is_a(axis, "IfcGridAxis"):
                 continue
             name = axis.AxisTag.strip() if isinstance(axis.AxisTag, str) else ""
-            curve = axis.AxisCurve.id() if axis.AxisCurve else None
+            curve = axis.AxisCurve.id() if _is_a(axis.AxisCurve, "IfcCurve") else None
             axes.setdefault(
                 (direction, axis.id()), _Axis(direction, position, name, curve)
             )
@@ -57,5 +64,5 @@ def label_grid_lines(grid: entity_instance, lines: dict[str, int]) -> dict[str, 
         axis = axes.get(curve)
         if axis is not None:
             label = f"Grid axis {axis.position} of {axis.direction} ({key})"
-            labels[key] = f"{label}: {axis.name}" if axis.name else label
+            labels[key] = f"{label} - {axis.name}" if axis.name else label
     return labels

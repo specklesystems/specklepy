@@ -128,7 +128,7 @@ class _Model:
 
     def shapes(self, guid: str) -> list[str]:
         """The labels without what is the same in all, or "-" for a line without one."""
-        label = re.compile(r"Grid axis (\d+ of [UVW]) \([^()]+\)(: .+)?")
+        label = re.compile(r"Grid axis (\d+ of [UVW]) \([^()]+\)( - .+)?")
         found = [label.fullmatch(name) for name in self.labels(guid)]
         return [m[1] + (m[2] or "") if m else "-" for m in found]
 
@@ -152,11 +152,11 @@ def test_a_grid_lists_its_axes_and_names_their_lines(model):
 
     assert model.axes(guid) == {"U": "1.1, 2", "V": "B", "W": "D, E"}
     assert model.shapes(guid) == [
-        "2 of U: 2",
+        "2 of U - 2",
         "-",
-        "1 of V: B",
-        "1 of U: 1.1",
-        "1 of W: D, E",
+        "1 of V - B",
+        "1 of U - 1.1",
+        "1 of W - D, E",
     ]
 
 
@@ -170,7 +170,7 @@ def test_an_axis_without_a_name_is_counted_and_still_marked(model):
 
     assert model.axes(guid) == {"U": "1", "Unnamed": "2"}
     assert model.shapes(guid) == [
-        "1 of U: 1",
+        "1 of U - 1",
         "2 of U",
         "1 of V",
     ]
@@ -184,7 +184,7 @@ def test_axes_that_touch_stay_separate_lines(model):
     guid = model.grid(model.drawing(one, a), U=[("1", one)], V=[("A", a)])
     model.run()
 
-    assert model.shapes(guid) == ["1 of U: 1", "1 of V: A"]
+    assert model.shapes(guid) == ["1 of U - 1", "1 of V - A"]
 
 
 def test_an_axis_that_is_not_drawn_is_still_listed(model):
@@ -194,7 +194,7 @@ def test_an_axis_that_is_not_drawn_is_still_listed(model):
     model.run()
 
     assert model.axes(partly) == {"U": "1", "V": "A"}
-    assert model.shapes(partly) == ["1 of U: 1"]
+    assert model.shapes(partly) == ["1 of U - 1"]
     assert model.axes(bare) == {"U": "1", "V": "A"}
 
 
@@ -205,8 +205,8 @@ def test_grids_that_share_a_drawing_keep_their_own_names(model):
     second = model.grid(drawing, U=[("X", one)], V=[("Y", a)])
     model.run()
 
-    assert model.shapes(first) == ["1 of U: 1", "1 of V: A"]
-    assert model.shapes(second) == ["1 of U: X", "1 of V: Y"]
+    assert model.shapes(first) == ["1 of U - 1", "1 of V - A"]
+    assert model.shapes(second) == ["1 of U - X", "1 of V - Y"]
 
 
 def test_lines_of_two_grids_never_have_the_same_label(model):
@@ -229,6 +229,7 @@ def test_lines_of_two_grids_never_have_the_same_label(model):
         ("IFCGRIDAXIS('2',$,.T.)", {"U": "1, 2", "V": "A"}),
         ("IFCGRIDAXIS('2',#999999,.T.)", {"U": "1, 2", "V": "A"}),
         ("IFCGRIDAXIS(2,$,.T.)", {"U": "1", "V": "A", "Unnamed": "1"}),
+        ("IFCGRIDAXIS('2',5,.T.)", {"U": "1, 2", "V": "A"}),
         ("IFCWALL('2',$,$,$,$,$,$,$,$)", {"U": "1", "V": "A"}),
     ],
 )
@@ -245,7 +246,19 @@ def test_a_malformed_axis_costs_only_itself(model, axis, listed, drawn):
     model.run()
 
     assert model.axes(guid) == listed
-    assert model.shapes(guid) == (["1 of U: 1", "1 of V: A"] if drawn else [])
+    assert model.shapes(guid) == (["1 of U - 1", "1 of V - A"] if drawn else [])
+
+
+@pytest.mark.parametrize("listed", ["5", "'x'", "(1,2)", "('x','y')", "#{axis}"])
+def test_a_malformed_list_costs_only_itself(model, listed):
+    one, a = model.line((0, 0), (0, 9)), model.line((0, 1), (9, 1))
+    guid = model.grid(model.drawing(one, a), U=[("1", one)], V=[("A", a)])
+    axis = model.f.by_guid(guid).UAxes[0].id()
+    model.edit(f",(#{axis}),", f",{listed.format(axis=axis)},")
+    model.run()
+
+    assert model.axes(guid) == {"V": "A"}
+    assert model.shapes(guid) == ["-", "1 of V - A"]
 
 
 def test_an_axis_that_is_listed_twice_counts_once(model):
