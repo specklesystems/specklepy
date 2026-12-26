@@ -59,6 +59,23 @@ _CRS_UNIT_METRES = {
 }
 
 
+def emit_source_unit(ifc_file: file, builder: BundleBuilder) -> None:
+    """Geometry is stored in metres, but elevations and lengths keep the source's
+    numbers, which only this unit explains (ENG-12457)."""
+    try:
+        unit = get_project_unit(ifc_file, "LENGTHUNIT")
+        name, metres = _name_and_size(unit) if unit else (None, None)
+    except Exception:
+        logger.warning("Failed to read the length unit", exc_info=True)
+        return
+    if name is not None:
+        builder.add_model_property("sourceFile.units", name)
+    elif metres is not None:
+        builder.add_model_property("sourceFile.metresPerUnit", metres, "m")
+    else:
+        logger.warning("The file has no known length unit")
+
+
 def emit_georeferencing(ifc_file: file, builder: BundleBuilder) -> None:
     options: dict[str, tuple[float, ...]] = {"internalOrigin": IDENTITY}
     map_transform = _map_conversion_transform(ifc_file)
@@ -160,11 +177,7 @@ def _emit_crs_units(ifc_file: file, map_unit: Any, builder: BundleBuilder) -> No
             metres = None
             units = _crs_unit_of_name(unit)
         else:
-            metres = _metres_per_unit(unit)
-            units = None if metres is None else _crs_unit_of_size(metres)
-            # Some files round the size of a survey foot to that of the other foot.
-            if units == "ft" and _crs_unit_of_name(unit.Name or "") == "US survey foot":
-                units = "US survey foot"
+            units, metres = _name_and_size(unit)
     except Exception:
         logger.warning("Failed to read the unit of the projected CRS", exc_info=True)
         return
@@ -174,6 +187,15 @@ def _emit_crs_units(ifc_file: file, map_unit: Any, builder: BundleBuilder) -> No
         builder.add_model_property("crs.metresPerUnit", metres, "m")
     else:
         logger.warning("The projected CRS has an unknown unit: %s", unit)
+
+
+def _name_and_size(unit: entity_instance) -> tuple[str | None, float | None]:
+    metres = _metres_per_unit(unit)
+    name = None if metres is None else _crs_unit_of_size(metres)
+    # Some files round the size of a survey foot to that of the other foot.
+    if name == "ft" and _crs_unit_of_name(unit.Name or "") == "US survey foot":
+        name = "US survey foot"
+    return name, metres
 
 
 def _metres_per_unit(unit: entity_instance) -> float | None:
