@@ -272,15 +272,38 @@ def test_map_unit_is_named_by_its_size(tmp_path, name, metres, units):
     assert size == (None if units else metres)
 
 
-def test_missing_map_unit_is_the_length_unit_of_the_project(tmp_path):
-    f = _georeferenced_file()
+@pytest.mark.parametrize(
+    ("scale", "factor", "units"),
+    [
+        (None, None, "mm"),
+        (1.0, None, "mm"),
+        (0.9996, None, "mm"),
+        (0.001, None, None),
+        (0.0009996, None, None),
+        (0.9144, None, None),
+        (1.0, 0.9996, "mm"),
+        (1.0, 0.001, None),
+    ],
+)
+def test_missing_map_unit_is_the_length_unit_unless_the_scale_differs(
+    tmp_path, caplog, scale, factor, units
+):
+    factors = dict.fromkeys(("FactorX", "FactorY", "FactorZ"), factor)
+    f = (
+        _georeferenced_file("IFC4X3_ADD2", "IfcMapConversionScaled", **factors)
+        if factor
+        else _georeferenced_file()
+    )
     millimetre = f.create_entity(
         "IfcSIUnit", UnitType="LENGTHUNIT", Name="METRE", Prefix="MILLI"
     )
     f.by_type("IfcUnitAssignment")[0].Units = [millimetre]
+    f.by_type("IfcMapConversion")[0].Scale = scale
     f.by_type("IfcProjectedCRS")[0].MapUnit = None
     rows = _emit(f, tmp_path)
-    assert rows["crs.units"][0] == "mm"
+    assert rows.get("crs.units", (None,))[0] == units
+    assert "crs.metresPerUnit" not in rows
+    assert ("no unit" in caplog.text) == (units is None)
 
 
 def test_map_unit_of_a_chain_of_units(tmp_path):

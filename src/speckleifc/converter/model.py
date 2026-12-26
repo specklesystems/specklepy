@@ -144,6 +144,16 @@ def _emit_crs_units(ifc_file: file, map_unit: Any, builder: BundleBuilder) -> No
         # IFC reads coordinates without a MapUnit in the project's length unit.
         unit = map_unit
         if unit is None or unit == "":
+            # Coordinates in the project's unit leave only a grid factor, close to 1.
+            parameters = geolocation.get_helmert_transformation_parameters(ifc_file)
+            scale = parameters.scale * parameters.factor_x if parameters else 1.0
+            if not 0.95 < scale < 1.05:
+                logger.warning(
+                    "The projected CRS has no unit, and with a map scale of %s it may "
+                    "not be the project's",
+                    scale,
+                )
+                return
             unit = get_project_unit(ifc_file, "LENGTHUNIT")
         if isinstance(unit, str):
             # IFC2X3 has a property with the name of the unit. IFC's foot is 0.3048 m.
