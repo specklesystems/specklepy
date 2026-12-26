@@ -106,12 +106,15 @@ def _synthetic_file():
     pipe_y = f.create_entity(
         "IfcFlowSegment", GlobalId=_named_guid("pipe_y"), Name="Pipe Y"
     )
+    pipe_z = f.create_entity(
+        "IfcFlowSegment", GlobalId=_named_guid("pipe_z"), Name="Pipe Z"
+    )
 
     f.create_entity(
         "IfcRelContainedInSpatialStructure",
         GlobalId=_guid(),
         RelatingStructure=storey,
-        RelatedElements=[wall, door, assembly, pipe_a, pipe_b, pipe_x, pipe_y],
+        RelatedElements=[wall, door, assembly, pipe_a, pipe_b, pipe_x, pipe_y, pipe_z],
     )
     # the wall is deliberately reachable twice (storey containment + space
     # containment) — the importer must keep the first conversion and not crash
@@ -164,7 +167,7 @@ def _synthetic_file():
     f.create_entity(
         "IfcRelAssignsToGroup",
         GlobalId=_guid(),
-        RelatedObjects=[pipe_a, pipe_b],
+        RelatedObjects=[pipe_a, pipe_b, pipe_z],
         RelatingGroup=hvac,
     )
     pwc = f.create_entity(
@@ -177,7 +180,7 @@ def _synthetic_file():
     f.create_entity(
         "IfcRelAssignsToGroup",
         GlobalId=_guid(),
-        RelatedObjects=[pipe_x, pipe_a],
+        RelatedObjects=[pipe_x, pipe_a, pipe_z],
         RelatingGroup=pwc,
     )
 
@@ -206,6 +209,13 @@ def _synthetic_file():
         RelatingPort=_port(pipe_x, "SOURCEANDSINK", "port_x"),
         RelatedPort=_port(pipe_y, "SOURCEANDSINK", "port_y"),
     )
+    # a and z share both systems, which does not say which one the connection is in
+    f.create_entity(
+        "IfcRelConnectsPorts",
+        GlobalId=_guid(),
+        RelatingPort=_port(pipe_a, "SOURCE", "port_a2"),
+        RelatedPort=_port(pipe_z, "SINK", "port_z"),
+    )
     # an opening is not converted, so a connection to its port has no second end
     f.create_entity(
         "IfcRelConnectsPorts",
@@ -221,13 +231,13 @@ def _synthetic_file():
         RelatedObjects=[*f.by_type("IfcDistributionPort"), opening, hvac],
         RelatingGroup=pwc,
     )
-    # a virtual element is an open boundary: two of these are between two rooms, the
-    # others do not say which rooms are open to each other
+    # what stands between rooms: a door, or a virtual element, which is an open
+    # boundary. Only between exactly two rooms does it say what it links.
     rooms = [
         f.create_entity("IfcSpace", GlobalId=_named_guid(f"room_{n}"), Name=f"Room {n}")
         for n in "abcd"
     ]
-    outside = f.create_entity("IfcExternalSpatialElement", GlobalId=_guid())
+    outside = f.create_entity("IfcExternalSpatialElement", GlobalId=_named_guid("out"))
     f.create_entity(
         "IfcRelAggregates",
         GlobalId=_guid(),
@@ -236,32 +246,51 @@ def _synthetic_file():
     )
     not_converted = f.create_entity("IfcSpace", GlobalId=_guid())
     same_guid = f.create_entity("IfcSpace", GlobalId=_named_guid("room_d"))
-    for label, sides in {
-        "open_boundary": rooms[:2],
-        "open_boundary_again": rooms[:2],
-        "open_boundary_of_three": rooms[1:],
-        "open_boundary_of_one": rooms[2:3],
-        "open_boundary_to_outside": [rooms[2], outside],
-        "open_boundary_repeated_guid": [rooms[3], same_guid],
-        "open_boundary_not_all_converted": [*rooms[2:], not_converted],
-    }.items():
-        virtual = f.create_entity("IfcVirtualElement", GlobalId=_named_guid(label))
+    door_2, door_3 = (
+        f.create_entity("IfcDoor", GlobalId=_named_guid(label), Name=label)
+        for label in ("door_2", "door_3")
+    )
+    f.create_entity(
+        "IfcRelContainedInSpatialStructure",
+        GlobalId=_guid(),
+        RelatingStructure=storey,
+        RelatedElements=[door_2, door_3],
+    )
+    loose_door = f.create_entity("IfcDoor", GlobalId=_named_guid("loose_door"))
+    virtual = [
+        f.create_entity("IfcVirtualElement", GlobalId=_named_guid(f"virtual_{n}"))
+        for n in range(7)
+    ]
+    for element, sides in (
+        (virtual[0], rooms[:2]),
+        (virtual[1], rooms[:2]),
+        (virtual[2], rooms[1:]),
+        (virtual[3], rooms[2:3]),
+        (virtual[4], [rooms[2], outside]),
+        (virtual[5], [rooms[3], same_guid]),
+        (virtual[6], [*rooms[2:], not_converted]),
+        (door, [*rooms[:2], rooms[1]]),
+        (door_2, rooms[:2]),
+        (door_3, rooms[1:]),
+        (loose_door, rooms[2:]),
+    ):
         for room in sides:
             f.create_entity(
                 "IfcRelSpaceBoundary",
                 GlobalId=_guid(),
                 RelatingSpace=room,
-                RelatedBuildingElement=virtual,
-                PhysicalOrVirtualBoundary="VIRTUAL",
-                InternalOrExternalBoundary="INTERNAL",
+                RelatedBuildingElement=element,
             )
     return f
 
 
 @pytest.fixture(scope="module")
 def bundle(tmp_path_factory):
-    out = str(tmp_path_factory.mktemp("synthetic"))
-    job = ImportJob(_synthetic_file(), out, BASE, _NoProgress())
+    return _import(_synthetic_file(), str(tmp_path_factory.mktemp("synthetic")))
+
+
+def _import(ifc_file, out: str):
+    job = ImportJob(ifc_file, out, BASE, _NoProgress())
     job._convert_and_emit()  # no geometry in the synthetic file — skip the pre-pass
     job.builder.build()
 
@@ -367,6 +396,8 @@ def test_system_labels_and_membership(bundle):
         (k_of("pipe_b"), sys_k["HVAC (AIRCONDITIONING)"]),
         (k_of("pipe_x"), sys_k["S_PWC"]),
         (k_of("pipe_a"), sys_k["S_PWC"]),
+        (k_of("pipe_z"), sys_k["HVAC (AIRCONDITIONING)"]),
+        (k_of("pipe_z"), sys_k["S_PWC"]),
     }
 
 
@@ -379,21 +410,44 @@ def test_connections(bundle):
     assert (int(Rel.CONNECTS_TO), x, y) in rels and (int(Rel.CONNECTS_TO), y, x) in rels
 
 
-def test_open_boundary_links_its_two_rooms(bundle):
+def _connections(bundle):
+    con, g, _, _ = bundle
+    return sorted(
+        con.execute(
+            f"SELECT src, dst, ord FROM {g}.envelope.relations.parquet') "
+            f"WHERE rel = {int(Rel.CONNECTS_TO)}"
+        ).fetchall()
+    )
+
+
+def test_connection_is_scoped_by_the_one_system_it_is_in(bundle):
     con, g, k_of, _ = bundle
-    links = con.execute(
-        f"""
-        SELECT src, dst, ord FROM {g}.envelope.relations.parquet')
-        WHERE rel = {int(Rel.CONNECTS_TO)} AND (src IN (SELECT unnest(?)))
-        """,
-        [[k_of(f"room_{n}") for n in "abcd"]],
-    ).fetchall()
-    a, b = k_of("room_a"), k_of("room_b")
-    assert sorted(links) == sorted([(a, b, 0), (b, a, 0)])
-    objects = con.execute(
-        f"SELECT application_id FROM {g}.eav.objects.parquet')"
-    ).fetchall()
-    assert (GUIDS["open_boundary"],) not in objects
+    hvac = con.execute(
+        f"SELECT id FROM {g}.envelope.nodes.parquet') WHERE name LIKE 'HVAC%'"
+    ).fetchone()[0]
+    a, b, x, y, z = (k_of(f"pipe_{n}") for n in "abxyz")
+    pipes = {a, b, x, y, z}
+    assert [c for c in _connections(bundle) if c[0] in pipes] == sorted(
+        [(a, b, hvac), (a, z, 0), (x, y, 0), (y, x, 0)]
+    )
+
+
+def test_doors_and_open_boundaries_link_their_two_rooms(bundle):
+    con, g, k_of, _ = bundle
+    a, b, c, d = (k_of(f"room_{n}") for n in "abcd")
+    links = [link for link in _connections(bundle) if link[0] in {a, b, c, d}]
+    assert links == sorted(
+        (*pair, scope)
+        for pair in ((a, b), (b, a))
+        for scope in (0, k_of("door"), k_of("door_2"))
+    )
+    assert not _application_ids(bundle) & {GUIDS["virtual_0"], GUIDS["loose_door"]}
+
+
+def _application_ids(bundle) -> set[str]:
+    con, g, _, _ = bundle
+    rows = con.execute(f"SELECT application_id FROM {g}.eav.objects.parquet')")
+    return {row[0] for row in rows.fetchall()}
 
 
 def test_every_object_has_data(bundle):

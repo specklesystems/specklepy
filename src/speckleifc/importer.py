@@ -136,7 +136,7 @@ class ImportJob:
 
         self._systems.extract(self.ifc_file)
         self._groups.extract(self.ifc_file)
-        relation.emit_connections(self.ifc_file, self.builder)
+        relation.emit_connections(self.ifc_file, self.builder, self._systems.systems_of)
         relation.emit_hosting(self.ifc_file, self.builder)
         relation.emit_space_boundaries(self.ifc_file, self.builder)
         emit_georeferencing(self.ifc_file, self.builder)
