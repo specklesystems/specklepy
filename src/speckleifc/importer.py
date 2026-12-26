@@ -22,7 +22,7 @@ from ifcopenshell.ifcopenshell_wrapper import Triangulation, TriangulationElemen
 
 from speckleifc.converter import relation
 from speckleifc.converter.geometry import transposed
-from speckleifc.converter.model import emit_georeferencing
+from speckleifc.converter.model import emit_georeferencing, emit_source_unit
 from speckleifc.converter.node import (
     DefinitionManager,
     GroupManager,
@@ -140,6 +140,7 @@ class ImportJob:
         relation.emit_connections(self.ifc_file, self.builder, self._systems.systems_of)
         relation.emit_hosting(self.ifc_file, self.builder)
         relation.emit_space_boundaries(self.ifc_file, self.builder)
+        emit_source_unit(self.ifc_file, self.builder)
         emit_georeferencing(self.ifc_file, self.builder)
 
         keys = [SceneViewKey.rel(Rel.ON_LEVEL)] if self._levels.has_levels else []
