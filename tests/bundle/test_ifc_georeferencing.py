@@ -234,6 +234,161 @@ def test_ifc2x3_map_conversion_keeps_its_scale(tmp_path):
     assert rows["modelPlacement.options.mapConversion.scale"][1] == 0.0009996
 
 
+def _foot(f, name, metres):
+    return f.create_entity(
+        "IfcConversionBasedUnit",
+        Dimensions=f.create_entity("IfcDimensionalExponents", 1, 0, 0, 0, 0, 0, 0),
+        UnitType="LENGTHUNIT",
+        **({"Name": name} if name else {}),
+        ConversionFactor=f.create_entity(
+            "IfcMeasureWithUnit",
+            ValueComponent=f.create_entity("IfcLengthMeasure", metres),
+            UnitComponent=f.create_entity(
+                "IfcSIUnit", UnitType="LENGTHUNIT", Name="METRE"
+            ),
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    ("name", "metres", "units"),
+    [
+        ("FOOT", 0.3048, "ft"),
+        ("US SURVEY FOOT", 1200 / 3937, "US survey foot"),
+        ("FOOT", 1200 / 3937, "US survey foot"),
+        ("FOOT", 0.304801, "US survey foot"),
+        ("US SURVEY FOOT", 0.3048, "US survey foot"),
+        (None, 0.3048, "ft"),
+        ("YARD", 0.9144, None),
+        ("FOOT", 0.305, None),
+    ],
+)
+def test_map_unit_is_named_by_its_size(tmp_path, name, metres, units):
+    f = _georeferenced_file()
+    f.by_type("IfcProjectedCRS")[0].MapUnit = _foot(f, name, metres)
+    rows = _emit(f, tmp_path)
+    assert rows.get("crs.units", (None,))[0] == units
+    size = rows.get("crs.metresPerUnit", (None, None))[1]
+    assert size == (None if units else metres)
+
+
+@pytest.mark.parametrize(
+    ("scale", "factor", "units"),
+    [
+        (None, None, "mm"),
+        (1.0, None, "mm"),
+        (0.9996, None, "mm"),
+        (0.001, None, None),
+        (0.0009996, None, None),
+        (0.9144, None, None),
+        (1.0, 0.9996, "mm"),
+        (1.0, 0.001, None),
+    ],
+)
+def test_missing_map_unit_is_the_length_unit_unless_the_scale_differs(
+    tmp_path, caplog, scale, factor, units
+):
+    factors = dict.fromkeys(("FactorX", "FactorY", "FactorZ"), factor)
+    f = (
+        _georeferenced_file("IFC4X3_ADD2", "IfcMapConversionScaled", **factors)
+        if factor
+        else _georeferenced_file()
+    )
+    millimetre = f.create_entity(
+        "IfcSIUnit", UnitType="LENGTHUNIT", Name="METRE", Prefix="MILLI"
+    )
+    f.by_type("IfcUnitAssignment")[0].Units = [millimetre]
+    f.by_type("IfcMapConversion")[0].Scale = scale
+    f.by_type("IfcProjectedCRS")[0].MapUnit = None
+    rows = _emit(f, tmp_path)
+    assert rows.get("crs.units", (None,))[0] == units
+    assert "crs.metresPerUnit" not in rows
+    assert ("no unit" in caplog.text) == (units is None)
+
+
+def test_map_unit_of_a_chain_of_units(tmp_path):
+    f = _georeferenced_file()
+    unit = _foot(f, "YARD", 3.0)
+    unit.ConversionFactor.UnitComponent = _foot(f, "FOOT", 304.8)
+    millimetre = f.create_entity(
+        "IfcSIUnit", UnitType="LENGTHUNIT", Name="METRE", Prefix="MILLI"
+    )
+    unit.ConversionFactor.UnitComponent.ConversionFactor.UnitComponent = millimetre
+    f.by_type("IfcProjectedCRS")[0].MapUnit = unit
+    rows = _emit(f, tmp_path)
+    assert rows["crs.metresPerUnit"][1] == pytest.approx(0.9144)
+
+
+def test_no_map_unit_and_no_length_unit(tmp_path, caplog):
+    f = _georeferenced_file()
+    f.by_type("IfcProjectedCRS")[0].MapUnit = None
+    f.by_type("IfcProject")[0].UnitsInContext = None
+    rows = _emit(f, tmp_path)
+    assert not {"crs.units", "crs.metresPerUnit"} & rows.keys()
+    assert "unit of the projected CRS" in caplog.text
+
+
+def test_geographic_crs_has_no_length_unit(tmp_path):
+    f = _georeferenced_file("IFC4X3_ADD2")
+    f.by_type("IfcMapConversion")[0].TargetCRS = f.create_entity(
+        "IfcGeographicCRS", Name="EPSG:4326"
+    )
+    rows = _emit(f, tmp_path)
+    assert rows["crs.horizontal.code"][0] == "4326"
+    assert not {"crs.units", "crs.metresPerUnit"} & rows.keys()
+
+
+def test_map_unit_without_a_size_is_left_out(tmp_path, caplog):
+    f = _georeferenced_file()
+    unit = _foot(f, "FOOT", 1.0)
+    unit.ConversionFactor.UnitComponent = unit
+    f.by_type("IfcProjectedCRS")[0].MapUnit = unit
+    rows = _emit(f, tmp_path)
+    assert not {"crs.units", "crs.metresPerUnit"} & rows.keys()
+    assert "unknown unit" in caplog.text
+    assert rows["crs.horizontal.code"][0] == "25832"
+
+
+@pytest.mark.parametrize(
+    ("text", "units"),
+    [
+        ("METRE", "m"),
+        ("Feet", "ft"),
+        ("US survey foot", "US survey foot"),
+        ("Millimeters", "mm"),
+        ("US_SURVEY_FOOT", "US survey foot"),
+        ("Klafter", None),
+        ("", "mm"),
+        (None, "mm"),
+    ],
+)
+def test_ifc2x3_map_unit_is_a_text(tmp_path, text, units):
+    f = ifcopenshell.file(schema="IFC2X3")
+    project, unit = _project_with_units(f)
+    unit.Prefix = "MILLI"
+    crs = {"Name": "EPSG:25832"} | ({} if text is None else {"MapUnit": text})
+    f.create_entity(
+        "IfcRelDefinesByProperties",
+        GlobalId=ifcopenshell.guid.new(),
+        RelatedObjects=[project],
+        RelatingPropertyDefinition=f.create_entity(
+            "IfcPropertySet",
+            GlobalId=ifcopenshell.guid.new(),
+            Name="ePSet_ProjectedCRS",
+            HasProperties=[
+                f.create_entity(
+                    "IfcPropertySingleValue",
+                    Name=name,
+                    NominalValue=f.create_entity("IfcLabel", value),
+                )
+                for name, value in crs.items()
+            ],
+        ),
+    )
+    rows = _emit(f, tmp_path)
+    assert rows.get("crs.units", (None,))[0] == units
+
+
 def test_bare_file_emits_baseline_only(tmp_path):
     f = ifcopenshell.file(schema="IFC4")
     _project_with_units(f)

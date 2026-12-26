@@ -14,9 +14,13 @@ import math
 from typing import Any
 
 import numpy as np
-from ifcopenshell import file
+from ifcopenshell import entity_instance, file
 from ifcopenshell.util import geolocation
-from ifcopenshell.util.unit import calculate_unit_scale
+from ifcopenshell.util.unit import (
+    calculate_unit_scale,
+    get_prefix_multiplier,
+    get_project_unit,
+)
 
 from specklepy.bundle.builder import BundleBuilder
 
@@ -30,11 +34,28 @@ IDENTITY = (
 )  # fmt: skip
 
 _CRS_UNIT_NAMES = {
+    "M": "m",
     "METRE": "m",
+    "METER": "m",
     "MILLIMETRE": "mm",
+    "MILLIMETER": "mm",
     "CENTIMETRE": "cm",
+    "CENTIMETER": "cm",
+    "FT": "ft",
     "FOOT": "ft",
+    "FEET": "ft",
     "INCH": "in",
+    "US SURVEY FOOT": "US survey foot",
+    "US SURVEY FEET": "US survey foot",
+}
+
+_CRS_UNIT_METRES = {
+    "m": 1.0,
+    "mm": 0.001,
+    "cm": 0.01,
+    "ft": 0.3048,
+    "in": 0.0254,
+    "US survey foot": 1200 / 3937,
 }
 
 
@@ -113,20 +134,71 @@ def _emit_crs(ifc_file: file, builder: BundleBuilder) -> None:
     description = crs.get("Description")
     if description:
         builder.add_model_property("crs.horizontal.definition", str(description))
-    units = _crs_units(crs.get("MapUnit"))
-    if units:
-        builder.add_model_property("crs.units", units)
+    # Coordinates of an IfcGeographicCRS are angles, and it has no MapUnit.
+    if ifc_file.schema == "IFC2X3" or "MapUnit" in crs:
+        _emit_crs_units(ifc_file, crs.get("MapUnit"), builder)
 
 
-def _crs_units(map_unit: Any) -> str | None:
-    if map_unit is None:
-        return None
+def _emit_crs_units(ifc_file: file, map_unit: Any, builder: BundleBuilder) -> None:
     try:
-        from ifcopenshell.util.unit import get_full_unit_name
-
-        return _CRS_UNIT_NAMES.get(get_full_unit_name(map_unit).upper())
+        # IFC reads coordinates without a MapUnit in the project's length unit.
+        unit = map_unit
+        if unit is None or unit == "":
+            # Coordinates in the project's unit leave only a grid factor, close to 1.
+            parameters = geolocation.get_helmert_transformation_parameters(ifc_file)
+            scale = parameters.scale * parameters.factor_x if parameters else 1.0
+            if not 0.95 < scale < 1.05:
+                logger.warning(
+                    "The projected CRS has no unit, and with a map scale of %s it may "
+                    "not be the project's",
+                    scale,
+                )
+                return
+            unit = get_project_unit(ifc_file, "LENGTHUNIT")
+        if isinstance(unit, str):
+            # IFC2X3 has a property with the name of the unit. IFC's foot is 0.3048 m.
+            metres = None
+            units = _crs_unit_of_name(unit)
+        else:
+            metres = _metres_per_unit(unit)
+            units = None if metres is None else _crs_unit_of_size(metres)
+            # Some files round the size of a survey foot to that of the other foot.
+            if units == "ft" and _crs_unit_of_name(unit.Name or "") == "US survey foot":
+                units = "US survey foot"
     except Exception:
-        return None
+        logger.warning("Failed to read the unit of the projected CRS", exc_info=True)
+        return
+    if units is not None:
+        builder.add_model_property("crs.units", units)
+    elif metres is not None:
+        builder.add_model_property("crs.metresPerUnit", metres, "m")
+    else:
+        logger.warning("The projected CRS has an unknown unit: %s", unit)
+
+
+def _metres_per_unit(unit: entity_instance) -> float | None:
+    metres = 1.0
+    for _ in range(5):  # a malformed unit can be defined by itself
+        if unit.is_a("IfcSIUnit"):
+            metres *= get_prefix_multiplier(unit.Prefix)
+            return metres if unit.Name == "METRE" and metres > 0 else None
+        if not unit.is_a("IfcConversionBasedUnit"):
+            return None
+        metres *= unit.ConversionFactor.ValueComponent.wrappedValue
+        unit = unit.ConversionFactor.UnitComponent
+    return None
+
+
+def _crs_unit_of_name(name: str) -> str | None:
+    key = name.strip().upper().replace("_", " ")
+    return _CRS_UNIT_NAMES.get(key) or _CRS_UNIT_NAMES.get(key.removesuffix("S"))
+
+
+def _crs_unit_of_size(metres: float) -> str | None:
+    """Goes by size, as files give the name FOOT to the US survey foot too. The two
+    differ by 2e-6, so the tolerance takes a size that is rounded to six decimals."""
+    name, size = min(_CRS_UNIT_METRES.items(), key=lambda u: abs(u[1] - metres))
+    return name if math.isclose(size, metres, rel_tol=1.5e-6) else None
 
 
 def _emit_true_north(ifc_file: file, builder: BundleBuilder) -> None:
