@@ -36,7 +36,7 @@ from speckleifc.ifc_geometry_processing import (
     create_curve_iterator,
     create_geometry_iterator,
 )
-from speckleifc.ifc_openshell_helpers import get_children
+from speckleifc.ifc_openshell_helpers import cut_decomposition_loops, get_children
 from speckleifc.progress import ProgressReporter
 from specklepy.bundle.builder import (
     BundleBuilder,
@@ -103,6 +103,7 @@ class ImportJob:
             },
         ) as activity:
             start = time.time()
+            cut_decomposition_loops(self.ifc_file)
             with start_activity("ImportJob.PreProcessGeometry"):
                 self._pre_process_geometry()
             print(f"Geometry conversion complete after {(time.time() - start):.3f}s")
@@ -136,7 +137,7 @@ class ImportJob:
 
         self._systems.extract(self.ifc_file)
         self._groups.extract(self.ifc_file)
-        relation.emit_connections(self.ifc_file, self.builder)
+        relation.emit_connections(self.ifc_file, self.builder, self._systems.systems_of)
         relation.emit_hosting(self.ifc_file, self.builder)
         relation.emit_space_boundaries(self.ifc_file, self.builder)
         emit_georeferencing(self.ifc_file, self.builder)
@@ -206,6 +207,7 @@ class ImportJob:
             product
             for product in self.ifc_file.by_type("IfcProduct")
             if product.Representation is not None
+            and product.GlobalId is not None
             and product.id() not in with_body
             and not product.is_a("IfcFeatureElement")
             and not product.is_a("IfcAnnotation")
@@ -292,6 +294,18 @@ class ImportJob:
         parent_object: BundleObject | None,
         parent_element: entity_instance | None,
     ) -> None:
+        if element.GlobalId is None:
+            # ENG-12391: invalid, but no reason to lose what hangs under it
+            logger.warning(
+                "Skipping #%d: %s has no GlobalId", element.id(), element.is_a()
+            )
+            for child in get_children(element):
+                if self._should_convert(child):
+                    self._convert_element(
+                        child, parent_container, parent_object, parent_element
+                    )
+            return
+
         guid = cast(str, element.GlobalId)
         existing = self.builder.try_get_object(guid)
         if existing is not None and existing.properties_written:

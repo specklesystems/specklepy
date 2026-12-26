@@ -5,6 +5,7 @@ materials, definitions, levels, systems and groups — each writing through the
 from __future__ import annotations
 
 import logging
+from collections import defaultdict
 from typing import Any, cast
 
 from ifcopenshell.entity_instance import entity_instance
@@ -140,9 +141,9 @@ class SystemManager:
 
     def __init__(self, builder: BundleBuilder) -> None:
         self._builder = builder
+        self.systems_of: defaultdict[int, set[int]] = defaultdict(set)
 
     def extract(self, ifc_file: file) -> None:
-        emitted: set[tuple[int, int]] = set()
         for rel in ifc_file.by_type("IfcRelAssignsToGroup"):
             group: entity_instance | None = rel.RelatingGroup
             if group is None or not group.is_a("IfcSystem"):
@@ -164,9 +165,16 @@ class SystemManager:
                 member_id = getattr(member, "GlobalId", None)
                 if not member_id:
                     continue
-                obj = self._builder.get_or_add_object(member_id)
-                if (obj.k, system.k) not in emitted:
-                    emitted.add((obj.k, system.k))
+                obj = self._builder.try_get_object(member_id)
+                if obj is None:
+                    logger.debug(
+                        "System member %s (%s) was not converted; skipping IN_SYSTEM",
+                        member_id,
+                        member.is_a(),
+                    )
+                    continue
+                if system.k not in self.systems_of[obj.k]:
+                    self.systems_of[obj.k].add(system.k)
                     obj.add_to_system(system)
 
 
