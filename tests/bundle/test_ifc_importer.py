@@ -5,6 +5,7 @@ system label folding, and the double-reachable-element policy."""
 
 from __future__ import annotations
 
+import multiprocessing
 from pathlib import Path
 
 import duckdb
@@ -488,34 +489,51 @@ def _hold_each_other(f, *ids: dict):
     return a
 
 
-def test_elements_without_a_guid_that_hold_each_other(bundle, tmp_path):
-    f = _synthetic_file()
-    f.create_entity(
-        "IfcRelContainedInSpatialStructure",
-        GlobalId=_guid(),
-        RelatingStructure=f.by_type("IfcBuildingStorey")[0],
-        RelatedElements=[_hold_each_other(f, {}, {})],
-    )
-    assert _application_ids(_import(f, str(tmp_path))) == _application_ids(bundle)
-
-
-def test_part_of_elements_that_hold_each_other(tmp_path):
-    f = _synthetic_file()
+def _import_geometry_in_a_loop(out: str) -> None:
+    path = Path(__file__).parent / "fixtures" / "cube_with_distribution_system.ifc"
+    f = ifcopenshell.open(str(path))
+    cube = next(p for p in f.by_type("IfcProduct") if p.Representation)
     whole = _hold_each_other(
         f, {"GlobalId": _named_guid("whole_a")}, {"GlobalId": _named_guid("whole_b")}
     )
-    part = f.create_entity("IfcWall", GlobalId=_named_guid("loop_part"))
-    f.create_entity(
-        "IfcRelAggregates",
-        GlobalId=_guid(),
-        RelatingObject=whole,
-        RelatedObjects=[part],
+    middle, part = (
+        f.create_entity(
+            "IfcWall",
+            GlobalId=_named_guid(label),
+            ObjectPlacement=cube.ObjectPlacement,
+            Representation=cube.Representation,
+        )
+        for label in ("loop_middle", "loop_part")
     )
-    job = ImportJob(f, str(tmp_path), BASE, _NoProgress())
-    job._placements[part.id()] = ([1.0] * 16, [])  # as if it had geometry
-    job._convert_uncontained()
-    for label in ("whole_a", "whole_b", "loop_part"):
+    for parent, child in ((whole, middle), (middle, part)):
+        f.create_entity(
+            "IfcRelAggregates",
+            GlobalId=_guid(),
+            RelatingObject=parent,
+            RelatedObjects=[child],
+        )
+    f.create_entity(
+        "IfcRelContainedInSpatialStructure",
+        GlobalId=_guid(),
+        RelatingStructure=f.by_type("IfcSpatialStructureElement")[0],
+        RelatedElements=[whole, _hold_each_other(f, {}, {})],
+    )
+    job = ImportJob(f, out, BASE, _NoProgress())
+    job.run()
+    assert job.geometries_count == job.geometries_used == 3
+    for label in ("whole_a", "whole_b", "loop_middle", "loop_part"):
         assert job.builder.try_get_object(GUIDS[label]).properties_written
+
+
+def test_geometry_in_a_loop_does_not_stop_the_import(tmp_path):
+    # in a process of its own: without the fix the geometry iterator never returns
+    process = multiprocessing.get_context("spawn").Process(
+        target=_import_geometry_in_a_loop, args=(str(tmp_path),), daemon=True
+    )
+    process.start()
+    process.join(30)
+    process.kill()
+    assert process.exitcode == 0
 
 
 def test_geometry_without_a_guid_does_not_stop_the_import(tmp_path, monkeypatch):

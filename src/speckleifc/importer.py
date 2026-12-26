@@ -36,7 +36,7 @@ from speckleifc.ifc_geometry_processing import (
     create_curve_iterator,
     create_geometry_iterator,
 )
-from speckleifc.ifc_openshell_helpers import get_children
+from speckleifc.ifc_openshell_helpers import cut_decomposition_loops, get_children
 from speckleifc.progress import ProgressReporter
 from specklepy.bundle.builder import (
     BundleBuilder,
@@ -80,8 +80,6 @@ class ImportJob:
 
         self._placements: dict[int, Placement] = {}
         """step id → placement, filled by the geometry pre-pass"""
-        self._skipped: set[int] = set()
-        """step ids of the elements without a GlobalId"""
         self._current_level = None
         self._current_storey_name: str | None = None
         self._current_room: BundleObject | None = None
@@ -105,6 +103,7 @@ class ImportJob:
             },
         ) as activity:
             start = time.time()
+            cut_decomposition_loops(self.ifc_file)
             with start_activity("ImportJob.PreProcessGeometry"):
                 self._pre_process_geometry()
             print(f"Geometry conversion complete after {(time.time() - start):.3f}s")
@@ -256,11 +255,7 @@ class ImportJob:
             if element.is_a("IfcFeatureElement") or not self._should_convert(element):
                 continue
             root = element
-            climbed: set[int] = set()
             while (parent := product_parent_of(root)) is not None:
-                if parent.id() in climbed:  # wholes that hold each other
-                    break
-                climbed.add(parent.id())
                 existing = self.builder.try_get_object(cast(str, parent.GlobalId))
                 if existing is not None and existing.properties_written:
                     break
@@ -300,9 +295,6 @@ class ImportJob:
         parent_element: entity_instance | None,
     ) -> None:
         if element.GlobalId is None:
-            if element.id() in self._skipped:
-                return
-            self._skipped.add(element.id())
             # ENG-12391: invalid, but no reason to lose what hangs under it
             logger.warning(
                 "Skipping #%d: %s has no GlobalId", element.id(), element.is_a()
