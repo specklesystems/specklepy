@@ -10,7 +10,7 @@ import logging
 from ifcopenshell.entity_instance import entity_instance
 from ifcopenshell.geom import file
 
-from specklepy.bundle.builder import BundleBuilder
+from specklepy.bundle.builder import BundleBuilder, BundleObject
 
 logger = logging.getLogger(__name__)
 
@@ -77,12 +77,17 @@ def emit_hosting(ifc_file: file, builder: BundleBuilder) -> None:
 
 def emit_space_boundaries(ifc_file: file, builder: BundleBuilder) -> None:
     emitted: set[tuple[int, int]] = set()
+    open_boundaries: dict[int, dict[int, BundleObject | None]] = {}
     for rel in ifc_file.by_type("IfcRelSpaceBoundary"):
         space = getattr(rel, "RelatingSpace", None)
         element = getattr(rel, "RelatedBuildingElement", None)
         if space is None or element is None:  # virtual boundary
             continue
         space_obj = builder.try_get_object(getattr(space, "GlobalId", None) or "")
+        if element.is_a("IfcVirtualElement"):
+            open_boundaries.setdefault(element.id(), {})[space.id()] = (
+                space_obj if space.is_a("IfcSpace") else None
+            )
         element_obj = builder.try_get_object(getattr(element, "GlobalId", None) or "")
         if space_obj is None or element_obj is None:
             logger.debug(
@@ -93,6 +98,19 @@ def emit_space_boundaries(ifc_file: file, builder: BundleBuilder) -> None:
         if (element_obj.k, space_obj.k) not in emitted:
             emitted.add((element_obj.k, space_obj.k))
             element_obj.bounds(space_obj)
+
+    # ENG-12353: a virtual element is nothing tangible, so what it says goes on the
+    # rooms. With more than two, it does not say which are open to each other.
+    linked: set[frozenset[int]] = set()
+    for sides in open_boundaries.values():
+        rooms = [room for room in sides.values() if room is not None]
+        pair = frozenset(room.k for room in rooms)
+        if len(sides) != 2 or len(pair) != 2 or pair in linked:
+            continue
+        linked.add(pair)
+        a, b = rooms
+        a.connect_to(b)
+        b.connect_to(a)
 
 
 def _owner_of_port(port: entity_instance | None) -> entity_instance | None:

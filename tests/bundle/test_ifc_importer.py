@@ -221,6 +221,40 @@ def _synthetic_file():
         RelatedObjects=[*f.by_type("IfcDistributionPort"), opening, hvac],
         RelatingGroup=pwc,
     )
+    # a virtual element is an open boundary: two of these are between two rooms, the
+    # others do not say which rooms are open to each other
+    rooms = [
+        f.create_entity("IfcSpace", GlobalId=_named_guid(f"room_{n}"), Name=f"Room {n}")
+        for n in "abcd"
+    ]
+    outside = f.create_entity("IfcExternalSpatialElement", GlobalId=_guid())
+    f.create_entity(
+        "IfcRelAggregates",
+        GlobalId=_guid(),
+        RelatingObject=storey,
+        RelatedObjects=[*rooms, outside],
+    )
+    not_converted = f.create_entity("IfcSpace", GlobalId=_guid())
+    same_guid = f.create_entity("IfcSpace", GlobalId=_named_guid("room_d"))
+    for label, sides in {
+        "open_boundary": rooms[:2],
+        "open_boundary_again": rooms[:2],
+        "open_boundary_of_three": rooms[1:],
+        "open_boundary_of_one": rooms[2:3],
+        "open_boundary_to_outside": [rooms[2], outside],
+        "open_boundary_repeated_guid": [rooms[3], same_guid],
+        "open_boundary_not_all_converted": [*rooms[2:], not_converted],
+    }.items():
+        virtual = f.create_entity("IfcVirtualElement", GlobalId=_named_guid(label))
+        for room in sides:
+            f.create_entity(
+                "IfcRelSpaceBoundary",
+                GlobalId=_guid(),
+                RelatingSpace=room,
+                RelatedBuildingElement=virtual,
+                PhysicalOrVirtualBoundary="VIRTUAL",
+                InternalOrExternalBoundary="INTERNAL",
+            )
     return f
 
 
@@ -343,6 +377,23 @@ def test_connections(bundle):
     assert (int(Rel.CONNECTS_TO), a, b) in rels
     assert (int(Rel.CONNECTS_TO), b, a) not in rels
     assert (int(Rel.CONNECTS_TO), x, y) in rels and (int(Rel.CONNECTS_TO), y, x) in rels
+
+
+def test_open_boundary_links_its_two_rooms(bundle):
+    con, g, k_of, _ = bundle
+    links = con.execute(
+        f"""
+        SELECT src, dst, ord FROM {g}.envelope.relations.parquet')
+        WHERE rel = {int(Rel.CONNECTS_TO)} AND (src IN (SELECT unnest(?)))
+        """,
+        [[k_of(f"room_{n}") for n in "abcd"]],
+    ).fetchall()
+    a, b = k_of("room_a"), k_of("room_b")
+    assert sorted(links) == sorted([(a, b, 0), (b, a, 0)])
+    objects = con.execute(
+        f"SELECT application_id FROM {g}.eav.objects.parquet')"
+    ).fetchall()
+    assert (GUIDS["open_boundary"],) not in objects
 
 
 def test_every_object_has_data(bundle):
