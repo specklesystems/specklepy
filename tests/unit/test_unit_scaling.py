@@ -35,7 +35,7 @@ from specklepy.objects.models.units import Units, get_scale_factor
         (Units.m, Units.cm, 987654.321, 98765432.1),
         (Units.m, Units.mm, 987654.321, 987654321),
         # Imperial
-        (Units.miles, Units.m, 123.45, 198673.517),
+        (Units.miles, Units.m, 123.45, 198673.5168),
         (Units.miles, Units.inches, 123.45, 7821792),
         (Units.yards, Units.m, 123.45, 112.88268),
         (Units.yards, Units.inches, 123.45, 4444.2),
@@ -47,6 +47,18 @@ from specklepy.objects.models.units import Units, get_scale_factor
 def test_get_scale_factor_between_units(
     fromUnits: Units, toUnits: Units, inValue: float, expectedOutValue: float
 ):
-    Tolerance = 1e-10
+    Tolerance = 1e-9
     actual = inValue * get_scale_factor(fromUnits, toUnits)
-    assert actual - expectedOutValue < Tolerance
+    assert abs(actual - expectedOutValue) < Tolerance
+
+
+def test_mile_and_yard_scale_factors_are_exact():
+    assert get_scale_factor(Units.miles, Units.m) == 1609.344
+    assert get_scale_factor(Units.yards, Units.m) == 0.9144
+    assert get_scale_factor(Units.miles, Units.yards) == 1760.0
+    assert get_scale_factor(Units.miles, Units.feet) == 5280.0
+    assert get_scale_factor(Units.miles, Units.inches) == pytest.approx(
+        63360.0, abs=1e-9
+    )
+    assert get_scale_factor(Units.yards, Units.feet) == 3.0
+    assert get_scale_factor(Units.yards, Units.inches) == 36.0

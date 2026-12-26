@@ -58,7 +58,7 @@ UNIT_SCALE = {
     Units.inches: 0.0254,
     Units.feet: 0.3048,
     Units.yards: 0.9144,
-    Units.miles: 1609.340,
+    Units.miles: 1609.344,
 }
 """Unit scaling factor to meters"""
 
