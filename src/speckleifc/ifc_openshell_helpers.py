@@ -47,10 +47,13 @@ def cut_decomposition_loops(ifc_file: file) -> None:
                     (part, rel) for part in rel.RelatedObjects or ()
                 )
     parts = {part for held in parts_of.values() for part, _ in held}
-    # what the import reaches first stays the whole
+    # from what the import reaches, so that a cut takes nothing out of its reach
     starts = sorted(
         parts_of,
-        key=lambda e: e in parts and not getattr(e, "ContainedInStructure", None),
+        key=lambda e: (
+            not (e.is_a("IfcProject") or getattr(e, "ContainedInStructure", None)),
+            e in parts,
+        ),
     )
     closing: dict[entity_instance, set[entity_instance]] = {}
     done: set[entity_instance] = set()

@@ -14,6 +14,7 @@ import pytest
 ifcopenshell = pytest.importorskip("ifcopenshell")  # requires the [speckleifc] extra
 
 from speckleifc.converter.node import MEP_SYSTEM_SUBTYPE  # noqa: E402
+from speckleifc.ifc_openshell_helpers import cut_decomposition_loops  # noqa: E402
 from speckleifc.importer import ImportJob  # noqa: E402
 from specklepy.bundle.spec import NODE_KINDS, NodeKind, Rel  # noqa: E402
 
@@ -487,6 +488,39 @@ def _hold_each_other(f, *ids: dict):
             RelatedObjects=[part],
         )
     return a
+
+
+@pytest.mark.parametrize("in_storey", ["contained", "aggregated"])
+def test_cutting_a_loop_loses_nothing_in_the_storey(tmp_path, in_storey):
+    f = _synthetic_file()
+    outside = f.create_entity("IfcElementAssembly", GlobalId=_guid())
+    held = f.create_entity("IfcRelAggregates", GlobalId=_guid(), RelatingObject=outside)
+    a = _hold_each_other(
+        f, {"GlobalId": _named_guid("whole_a")}, {"GlobalId": _named_guid("whole_b")}
+    )
+    held.RelatedObjects = [f.by_guid(GUIDS["whole_b"])]
+    storey = f.by_type("IfcBuildingStorey")[0]
+    if in_storey == "contained":
+        f.create_entity(
+            "IfcRelContainedInSpatialStructure",
+            GlobalId=_guid(),
+            RelatingStructure=storey,
+            RelatedElements=[a],
+        )
+    else:
+        f.create_entity(
+            "IfcRelAggregates",
+            GlobalId=_guid(),
+            RelatingObject=storey,
+            RelatedObjects=[a],
+        )
+    # the relation of the project last, so that file order does not decide
+    first = f.by_type("IfcProject")[0].IsDecomposedBy[0]
+    f.create_entity("IfcRelAggregates", *first)
+    f.remove(first)
+    cut_decomposition_loops(f)
+    ids = _application_ids(_import(f, str(tmp_path)))
+    assert {GUIDS["whole_a"], GUIDS["whole_b"]} <= ids
 
 
 def _import_geometry_in_a_loop(out: str) -> None:
