@@ -3,28 +3,43 @@ name is a property of the grid, and a label on the line that draws it."""
 
 from __future__ import annotations
 
+from typing import NamedTuple
+
 from ifcopenshell.entity_instance import entity_instance
 
-_LISTS = ("U", "V", "W")
+
+class _Axis(NamedTuple):
+    direction: str
+    position: int
+    name: str
+    curve: int | None
+    """step id, or None in a malformed file"""
 
 
-def _axes(grid: entity_instance) -> list[tuple[str, str, int]]:
-    """``(name, list and position, step id of the curve)`` of each axis"""
-    return [
-        ((axis.AxisTag or "").strip(), f"{letter}{n}", axis.AxisCurve.id())
-        for letter in _LISTS
-        for n, axis in enumerate(getattr(grid, f"{letter}Axes") or (), start=1)
-    ]
+def _axes(grid: entity_instance) -> list[_Axis]:
+    axes: dict[tuple[str, int], _Axis] = {}
+    for direction in ("U", "V", "W"):
+        listed = getattr(grid, f"{direction}Axes") or ()
+        for position, axis in enumerate(listed, start=1):
+            if not axis.is_a("IfcGridAxis"):
+                continue
+            name = axis.AxisTag.strip() if isinstance(axis.AxisTag, str) else ""
+            curve = axis.AxisCurve.id() if axis.AxisCurve else None
+            axes.setdefault(
+                (direction, axis.id()), _Axis(direction, position, name, curve)
+            )
+    return list(axes.values())
 
 
 def extract_grid_axes(grid: entity_instance) -> dict[str, object]:
-    axes = _axes(grid)
-    properties: dict[str, object] = {}
-    for letter in _LISTS:
-        names = [name for name, place, _ in axes if name and place[0] == letter]
-        if names:
-            properties[letter] = ", ".join(names)
-    unnamed = sum(not name for name, _, _ in axes)
+    names: dict[str, list[str]] = {}
+    unnamed = 0
+    for axis in _axes(grid):
+        if axis.name:
+            names.setdefault(axis.direction, []).append(axis.name)
+        else:
+            unnamed += 1
+    properties: dict[str, object] = {k: ", ".join(v) for k, v in names.items()}
     if unnamed:
         properties["Unnamed"] = unnamed
     return properties
@@ -33,12 +48,14 @@ def extract_grid_axes(grid: entity_instance) -> dict[str, object]:
 def label_grid_lines(grid: entity_instance, lines: dict[str, int]) -> dict[str, str]:
     """``lines``: geometry key → step id of the curve that the line draws.
 
-    The label ends with the geometry key because the Revit connector takes it for the
-    name of a family: the axes "1" of two grids would be one family.
+    The geometry key stands before the name because the Revit connector names a family
+    after the start of the label: the axes "1" of two grids would be one family.
     """
-    axes = {curve: (name, place) for name, place, curve in _axes(grid)}
-    return {
-        key: f"{axes[curve][0]} (grid axis {axes[curve][1]}, {key})".lstrip()
-        for key, curve in lines.items()
-        if curve in axes
-    }
+    axes = {axis.curve: axis for axis in _axes(grid)}
+    labels: dict[str, str] = {}
+    for key, curve in lines.items():
+        axis = axes.get(curve)
+        if axis is not None:
+            label = f"Grid axis {axis.position} of {axis.direction} ({key})"
+            labels[key] = f"{label}: {axis.name}" if axis.name else label
+    return labels

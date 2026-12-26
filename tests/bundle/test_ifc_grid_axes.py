@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import duckdb
@@ -86,6 +87,14 @@ class _Model:
     def run(self) -> None:
         ImportJob(self.f, str(self.out), BASE, _NoProgress()).run()
 
+    def edit(self, old: str, new: str) -> None:
+        """For what the library refuses to create, but reads from a file."""
+        text = self.f.to_string()
+        assert text.count(old) == 1
+        path = self.out / "edited.ifc"
+        path.write_text(text.replace(old, new))
+        self.f = open_ifc(str(path))
+
     def _table(self, name: str) -> str:
         return f"read_parquet('{self.out}/{BASE}.{name}.parquet')"
 
@@ -102,8 +111,8 @@ class _Model:
         ).fetchall()
         return {path.removeprefix("properties.Grid Axes."): v for path, v in rows}
 
-    def shapes(self, guid: str) -> list[str]:
-        """The names of the lines a grid shows, in their order, without their key."""
+    def labels(self, guid: str) -> list[str]:
+        """The names of the lines a grid shows, in their order."""
         rows = duckdb.sql(
             f"""
             SELECT d.name
@@ -115,11 +124,13 @@ class _Model:
             WHERE o.application_id = '{guid}' ORDER BY r.ord
             """
         ).fetchall()
-        names = [name for (name,) in rows]
-        assert len(set(names)) == len(names)
-        return [
-            name.rsplit(", ", 1)[0] if "(grid axis" in name else "-" for name in names
-        ]
+        return [name for (name,) in rows]
+
+    def shapes(self, guid: str) -> list[str]:
+        """The labels without what is the same in all, or "-" for a line without one."""
+        label = re.compile(r"Grid axis (\d+ of [UVW]) \([^()]+\)(: .+)?")
+        found = [label.fullmatch(name) for name in self.labels(guid)]
+        return [m[1] + (m[2] or "") if m else "-" for m in found]
 
 
 @pytest.fixture
@@ -141,11 +152,11 @@ def test_a_grid_lists_its_axes_and_names_their_lines(model):
 
     assert model.axes(guid) == {"U": "1.1, 2", "V": "B", "W": "D, E"}
     assert model.shapes(guid) == [
-        "2 (grid axis U2",
+        "2 of U: 2",
         "-",
-        "B (grid axis V1",
-        "1.1 (grid axis U1",
-        "D, E (grid axis W1",
+        "1 of V: B",
+        "1 of U: 1.1",
+        "1 of W: D, E",
     ]
 
 
@@ -159,9 +170,9 @@ def test_an_axis_without_a_name_is_counted_and_still_marked(model):
 
     assert model.axes(guid) == {"U": "1", "Unnamed": "2"}
     assert model.shapes(guid) == [
-        "1 (grid axis U1",
-        "(grid axis U2",
-        "(grid axis V1",
+        "1 of U: 1",
+        "2 of U",
+        "1 of V",
     ]
 
 
@@ -173,7 +184,7 @@ def test_axes_that_touch_stay_separate_lines(model):
     guid = model.grid(model.drawing(one, a), U=[("1", one)], V=[("A", a)])
     model.run()
 
-    assert model.shapes(guid) == ["1 (grid axis U1", "A (grid axis V1"]
+    assert model.shapes(guid) == ["1 of U: 1", "1 of V: A"]
 
 
 def test_an_axis_that_is_not_drawn_is_still_listed(model):
@@ -183,7 +194,7 @@ def test_an_axis_that_is_not_drawn_is_still_listed(model):
     model.run()
 
     assert model.axes(partly) == {"U": "1", "V": "A"}
-    assert model.shapes(partly) == ["1 (grid axis U1"]
+    assert model.shapes(partly) == ["1 of U: 1"]
     assert model.axes(bare) == {"U": "1", "V": "A"}
 
 
@@ -194,5 +205,54 @@ def test_grids_that_share_a_drawing_keep_their_own_names(model):
     second = model.grid(drawing, U=[("X", one)], V=[("Y", a)])
     model.run()
 
-    assert model.shapes(first) == ["1 (grid axis U1", "A (grid axis V1"]
-    assert model.shapes(second) == ["X (grid axis U1", "Y (grid axis V1"]
+    assert model.shapes(first) == ["1 of U: 1", "1 of V: A"]
+    assert model.shapes(second) == ["1 of U: X", "1 of V: Y"]
+
+
+def test_lines_of_two_grids_never_have_the_same_label(model):
+    # The Revit connector takes the label for the name of a family, and cuts it to its
+    # first 90 characters.
+    name = "1" * 120
+    guids = [
+        model.grid(model.drawing(one), U=[(name, one)], V=[])
+        for one in (model.line((0, 0), (0, 9)), model.line((3, 0), (3, 9)))
+    ]
+    model.run()
+
+    first, second = (model.labels(guid)[0] for guid in guids)
+    assert first[:90] != second[:90]
+
+
+@pytest.mark.parametrize(
+    ("axis", "listed"),
+    [
+        ("IFCGRIDAXIS('2',$,.T.)", {"U": "1, 2", "V": "A"}),
+        ("IFCGRIDAXIS('2',#999999,.T.)", {"U": "1, 2", "V": "A"}),
+        ("IFCGRIDAXIS(2,$,.T.)", {"U": "1", "V": "A", "Unnamed": "1"}),
+        ("IFCWALL('2',$,$,$,$,$,$,$,$)", {"U": "1", "V": "A"}),
+    ],
+)
+@pytest.mark.parametrize("drawn", [True, False])
+def test_a_malformed_axis_costs_only_itself(model, axis, listed, drawn):
+    one, two = model.line((0, 0), (0, 9)), model.line((3, 0), (3, 9))
+    a = model.line((0, 1), (9, 1))
+    guid = model.grid(
+        model.drawing(one, a) if drawn else None,
+        U=[("1", one), ("2", two)],
+        V=[("A", a)],
+    )
+    model.edit(f"IFCGRIDAXIS('2',#{two.id()},.T.)", axis)
+    model.run()
+
+    assert model.axes(guid) == listed
+    assert model.shapes(guid) == (["1 of U: 1", "1 of V: A"] if drawn else [])
+
+
+def test_an_axis_that_is_listed_twice_counts_once(model):
+    one = model.line((0, 0), (0, 9))
+    guid = model.grid(model.drawing(one), U=[("1", one)], V=[("A", one)])
+    grid = model.f.by_guid(guid)
+    grid.UAxes = [grid.UAxes[0]] * 5
+    model.run()
+
+    assert model.axes(guid) == {"U": "1", "V": "A"}
