@@ -3,7 +3,7 @@ name is a property of the grid, and a label on the line that draws it."""
 
 from __future__ import annotations
 
-from typing import NamedTuple
+from typing import NamedTuple, TypeGuard
 
 from ifcopenshell.entity_instance import entity_instance
 
@@ -16,24 +16,37 @@ class _Axis(NamedTuple):
     """step id, or None in a malformed file"""
 
 
-def _is_a(value: object, ifc_class: str) -> bool:
+def _is_a(value: object, ifc_class: str) -> TypeGuard[entity_instance]:
     """A malformed file can have any value in the place of an entity."""
     return isinstance(value, entity_instance) and value.is_a(ifc_class)
+
+
+def _read(entity: entity_instance, attribute: str) -> object:
+    """None for a value that a cut-off record does not have"""
+    try:
+        return getattr(entity, attribute)
+    except RuntimeError:
+        return None
 
 
 def _axes(grid: entity_instance) -> list[_Axis]:
     axes: dict[tuple[str, int], _Axis] = {}
     for direction in ("U", "V", "W"):
-        listed = getattr(grid, f"{direction}Axes")
+        listed = _read(grid, f"{direction}Axes")
         if not isinstance(listed, tuple):
             continue
         for position, axis in enumerate(listed, start=1):
             if not _is_a(axis, "IfcGridAxis"):
                 continue
-            name = axis.AxisTag.strip() if isinstance(axis.AxisTag, str) else ""
-            curve = axis.AxisCurve.id() if _is_a(axis.AxisCurve, "IfcCurve") else None
+            tag, curve = _read(axis, "AxisTag"), _read(axis, "AxisCurve")
             axes.setdefault(
-                (direction, axis.id()), _Axis(direction, position, name, curve)
+                (direction, axis.id()),
+                _Axis(
+                    direction,
+                    position,
+                    tag.strip() if isinstance(tag, str) else "",
+                    curve.id() if _is_a(curve, "IfcCurve") else None,
+                ),
             )
     return list(axes.values())
 

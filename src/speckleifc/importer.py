@@ -220,9 +220,11 @@ class ImportJob:
             shape = cast(TriangulationElement, iterator.get())
             self.curve_geometries_count += 1
             step_id = cast(int, shape.id)
+            product = self.ifc_file.by_id(step_id)
             try:
                 definitions = self._definitions.curve_definitions_for(
-                    cast(Triangulation, shape.geometry), self.ifc_file.by_id(step_id)
+                    cast(Triangulation, shape.geometry),
+                    product if product.is_a("IfcGrid") else None,
                 )
                 if definitions:
                     matrix = shape.transformation.matrix

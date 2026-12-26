@@ -230,6 +230,8 @@ def test_lines_of_two_grids_never_have_the_same_label(model):
         ("IFCGRIDAXIS('2',#999999,.T.)", {"U": "1, 2", "V": "A"}),
         ("IFCGRIDAXIS(2,$,.T.)", {"U": "1", "V": "A", "Unnamed": "1"}),
         ("IFCGRIDAXIS('2',5,.T.)", {"U": "1, 2", "V": "A"}),
+        ("IFCGRIDAXIS('2')", {"U": "1, 2", "V": "A"}),
+        ("IFCGRIDAXIS()", {"U": "1", "V": "A", "Unnamed": "1"}),
         ("IFCWALL('2',$,$,$,$,$,$,$,$)", {"U": "1", "V": "A"}),
     ],
 )
@@ -259,6 +261,17 @@ def test_a_malformed_list_costs_only_itself(model, listed):
 
     assert model.axes(guid) == {"V": "A"}
     assert model.shapes(guid) == ["-", "1 of V - A"]
+
+
+def test_a_grid_record_that_is_cut_off_keeps_what_it_has(model):
+    one, a = model.line((0, 0), (0, 9)), model.line((0, 1), (9, 1))
+    guid = model.grid(model.drawing(one, a), U=[("1", one)], V=[("A", a)])
+    v = model.f.by_guid(guid).VAxes[0].id()
+    model.edit(f",(#{v}),$,$);", ");")
+    model.run()
+
+    assert model.axes(guid) == {"U": "1"}
+    assert model.shapes(guid) == ["1 of U - 1", "-"]
 
 
 def test_an_axis_that_is_listed_twice_counts_once(model):

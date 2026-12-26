@@ -11,7 +11,11 @@ from ifcopenshell.entity_instance import entity_instance
 from ifcopenshell.geom import file
 from ifcopenshell.ifcopenshell_wrapper import Triangulation
 
-from speckleifc.converter.geometry import curves_to_speckle, geometry_to_speckle
+from speckleifc.converter.geometry import (
+    curve_ids,
+    curves_to_speckle,
+    geometry_to_speckle,
+)
 from speckleifc.converter.grid import label_grid_lines
 from specklepy.bundle.builder import (
     BundleBuilder,
@@ -76,23 +80,23 @@ class DefinitionManager:
         return definitions
 
     def curve_definitions_for(
-        self, geometry: Triangulation, product: entity_instance
+        self, geometry: Triangulation, grid: entity_instance | None = None
     ) -> list[BundleDefinition]:
         key = cast(str, geometry.id)
-        is_grid = product.is_a("IfcGrid")
-        if is_grid:
+        if grid is not None:
             # two grids can share a drawing, and each has its own names for the lines
-            key = f"{key}_{product.id()}"
+            key = f"{key}_{grid.id()}"
         cached = self._definitions_by_geometry.get(f"crv:{key}")
         if cached is not None:
             return cached
 
         curves = curves_to_speckle(geometry, key)
-        lines = {cast(str, line.applicationId): curve for line, _, curve in curves}
-        definitions = self._add_definitions(
-            [(line, material) for line, material, _ in curves],
-            label_grid_lines(product, lines) if is_grid else None,
-        )
+        labels: dict[str, str] = {}
+        if grid is not None:
+            keys = [cast(str, line.applicationId) for line, _ in curves]
+            lines = dict(zip(keys, curve_ids(geometry), strict=True))
+            labels = label_grid_lines(grid, lines)
+        definitions = self._add_definitions(curves, labels)
         self._definitions_by_geometry[f"crv:{key}"] = definitions
         return definitions
 

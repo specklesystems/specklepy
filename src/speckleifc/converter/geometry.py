@@ -88,16 +88,33 @@ def geometry_to_speckle(geometry: Triangulation) -> list[tuple[Mesh, RenderMater
 
 
 def curves_to_speckle(
-    geometry: Triangulation, key: str
-) -> list[tuple[Polyline, RenderMaterial, int]]:
+    geometry: Triangulation, key: str | None = None
+) -> list[tuple[Polyline, RenderMaterial]]:
     """Join a curve triangulation's edges into polylines, one per connected run of
-    same-style edges, each with its material and the step id of its curve.
+    same-style edges, paired with their material.
 
     Joining relies on shared vertex indices, so the iterator must weld vertices.
     """
     materials = cast(Sequence[style], geometry.materials)
-    edges = cast(Sequence[int], geometry.edges)
     verts = cast(Sequence[float], geometry.verts)
+
+    key = key or cast(str, geometry.id)
+    result = []
+    for n, (indices, material_id, _) in enumerate(_connected_runs(geometry)):
+        value = [verts[v * 3 + axis] for v in indices for axis in range(3)]
+        polyline = Polyline(value=value, units="m", applicationId=f"{key}_crv{n}")
+        result.append((polyline, _material_to_speckle(materials[material_id])))
+    return result
+
+
+def curve_ids(geometry: Triangulation) -> list[int]:
+    """The step id of the curve behind each polyline of ``curves_to_speckle``."""
+    return [curve_id for _, _, curve_id in _connected_runs(geometry)]
+
+
+def _connected_runs(geometry: Triangulation) -> list[tuple[list[int], int, int]]:
+    """``(vertex indices, material id, step id of the curve)`` of each run"""
+    edges = cast(Sequence[int], geometry.edges)
     material_ids = cast(Sequence[int], geometry.material_ids)
     item_ids = cast(Sequence[int], geometry.edges_item_ids)
     EDGE_COUNT = len(edges) // 2
@@ -110,14 +127,7 @@ def curves_to_speckle(
             runs[-1][0].append(end)
         else:
             runs.append(([start, end], material_id, item_ids[i]))
-
-    result = []
-    for n, (indices, material_id, item_id) in enumerate(runs):
-        value = [verts[v * 3 + axis] for v in indices for axis in range(3)]
-        polyline = Polyline(value=value, units="m", applicationId=f"{key}_crv{n}")
-        material = _material_to_speckle(materials[material_id])
-        result.append((polyline, material, item_id))
-    return result
+    return runs
 
 
 def _material_to_speckle(material: style) -> RenderMaterial:
