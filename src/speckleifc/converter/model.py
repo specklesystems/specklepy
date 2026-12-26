@@ -44,6 +44,13 @@ def emit_georeferencing(ifc_file: file, builder: BundleBuilder) -> None:
     if map_transform is not None:
         options["mapConversion"] = map_transform
     builder.add_model_placement("internalOrigin", IDENTITY, "m", False, options=options)
+    if map_transform is not None:
+        # Models imported before ENG-12407 have a transform without the source's scale.
+        # This row tells them apart, so it is written for a scale of 1 too.
+        builder.add_model_property(
+            "modelPlacement.options.mapConversion.scale",
+            float(geolocation.get_helmert_transformation_parameters(ifc_file).scale),
+        )
     _emit_crs(ifc_file, builder)
     _emit_true_north(ifc_file, builder)
     _emit_site_anchor(ifc_file, builder)
@@ -52,19 +59,40 @@ def emit_georeferencing(ifc_file: file, builder: BundleBuilder) -> None:
 
 def _map_conversion_transform(ifc_file: file) -> tuple[float, ...] | None:
     try:
-        if geolocation.get_helmert_transformation_parameters(ifc_file) is None:
+        parameters = geolocation.get_helmert_transformation_parameters(ifc_file)
+        if parameters is None:
             return None
         # local (project units) → map units; stored coordinates are metres, so
         # pre-scale metres → project units.
         local_to_map = geolocation.auto_local2global(
             ifc_file, np.eye(4), should_return_in_map_units=True
         )
+        local_to_map[:3, :3] = _linear_part(ifc_file, parameters)
         unit_scale = calculate_unit_scale(ifc_file)  # project length unit → metres
         metres_to_local = np.diag([1.0 / unit_scale] * 3 + [1.0])
         return tuple(float(v) for v in (local_to_map @ metres_to_local).flatten())
     except Exception:
         logger.warning("Failed to derive the IFC map conversion", exc_info=True)
         return None
+
+
+def _linear_part(
+    ifc_file: file, parameters: geolocation.HelmertTransformation
+) -> np.ndarray:
+    """Rotation and scale from project units to map units. ``auto_local2global``
+    normalizes the axes of its result, which drops the scale (ENG-12407)."""
+    theta = math.atan2(parameters.xao, parameters.xaa)
+    rotation = np.array(
+        [
+            [math.cos(theta), -math.sin(theta), 0.0],
+            [math.sin(theta), math.cos(theta), 0.0],
+            [0.0, 0.0, 1.0],
+        ]
+    )
+    factors = np.array([parameters.factor_x, parameters.factor_y, parameters.factor_z])
+    linear = rotation @ np.diag(parameters.scale * factors)
+    wcs = geolocation.get_wcs(ifc_file)
+    return linear if wcs is None else linear @ np.linalg.inv(wcs)[:3, :3]
 
 
 def _emit_crs(ifc_file: file, builder: BundleBuilder) -> None:
