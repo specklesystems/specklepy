@@ -25,8 +25,15 @@ def emit_connections(ifc_file: file, builder: BundleBuilder) -> None:
         target_id = getattr(target, "GlobalId", None)
         if not source_id or not target_id:
             continue
-        source_obj = builder.get_or_add_object(source_id)
-        target_obj = builder.get_or_add_object(target_id)
+        source_obj = builder.try_get_object(source_id)
+        target_obj = builder.try_get_object(target_id)
+        if source_obj is None or target_obj is None:
+            logger.debug(
+                "Connection %s → %s not fully converted; skipping CONNECTS_TO",
+                source_id,
+                target_id,
+            )
+            continue
         src_flow = getattr(rel.RelatingPort, "FlowDirection", None)
         tgt_flow = getattr(rel.RelatedPort, "FlowDirection", None)
         # SOURCE→SINK is directed; anything else is undirected → reciprocal pair

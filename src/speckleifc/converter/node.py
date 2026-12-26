@@ -164,7 +164,14 @@ class SystemManager:
                 member_id = getattr(member, "GlobalId", None)
                 if not member_id:
                     continue
-                obj = self._builder.get_or_add_object(member_id)
+                obj = self._builder.try_get_object(member_id)
+                if obj is None:
+                    logger.debug(
+                        "System member %s (%s) was not converted; skipping IN_SYSTEM",
+                        member_id,
+                        member.is_a(),
+                    )
+                    continue
                 if (obj.k, system.k) not in emitted:
                     emitted.add((obj.k, system.k))
                     obj.add_to_system(system)

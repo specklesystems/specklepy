@@ -145,6 +145,43 @@ def _synthetic_file():
         RelatedBuildingElement=wall,
     )
 
+    # not in the spatial structure, and without geometry: the virtual element between
+    # two rooms, a valve that only its system names, and a frame with one part
+    virtual = f.create_entity(
+        "IfcVirtualElement", GlobalId=_named_guid("virtual"), Name="Gap"
+    )
+    f.create_entity(
+        "IfcRelSpaceBoundary",
+        GlobalId=_guid(),
+        RelatingSpace=space,
+        RelatedBuildingElement=virtual,
+    )
+    valve = f.create_entity("IfcValve", GlobalId=_named_guid("valve"), Name="Valve")
+    frame = f.create_entity(
+        "IfcElementAssembly", GlobalId=_named_guid("frame"), Name="Frame"
+    )
+    f.create_entity(
+        "IfcRelAggregates",
+        GlobalId=_guid(),
+        RelatingObject=frame,
+        RelatedObjects=[
+            f.create_entity("IfcBeam", GlobalId=_named_guid("beam"), Name="Beam")
+        ],
+    )
+
+    # two elements that hold each other must not hang the import
+    ring = [
+        f.create_entity("IfcBeam", GlobalId=_named_guid(label), Name=label)
+        for label in ("ring_a", "ring_b")
+    ]
+    for whole, part in (ring, ring[::-1]):
+        f.create_entity(
+            "IfcRelAggregates",
+            GlobalId=_guid(),
+            RelatingObject=whole,
+            RelatedObjects=[part],
+        )
+
     # group: wall in a plain IfcGroup
     group = f.create_entity("IfcGroup", GlobalId=_named_guid("group"), Name="G1")
     f.create_entity(
@@ -177,7 +214,7 @@ def _synthetic_file():
     f.create_entity(
         "IfcRelAssignsToGroup",
         GlobalId=_guid(),
-        RelatedObjects=[pipe_x, pipe_a],
+        RelatedObjects=[pipe_x, pipe_a, valve],
         RelatingGroup=pwc,
     )
 
@@ -205,6 +242,23 @@ def _synthetic_file():
         GlobalId=_guid(),
         RelatingPort=_port(pipe_x, "SOURCEANDSINK", "port_x"),
         RelatedPort=_port(pipe_y, "SOURCEANDSINK", "port_y"),
+    )
+    # an opening is not converted, so a connection to its port has no second end
+    f.create_entity(
+        "IfcRelConnectsPorts",
+        GlobalId=_guid(),
+        RelatingPort=_port(pipe_y, "SOURCE", "port_y2"),
+        RelatedPort=_port(opening, "SINK", "port_opening"),
+    )
+    f.create_entity(
+        "IfcRelAssignsToGroup",
+        GlobalId=_guid(),
+        RelatedObjects=[
+            *(p for p in f.by_type("IfcDistributionPort")),
+            opening,
+            hvac,
+        ],
+        RelatingGroup=pwc,
     )
     return f
 
@@ -318,6 +372,7 @@ def test_system_labels_and_membership(bundle):
         (k_of("pipe_b"), sys_k["HVAC (AIRCONDITIONING)"]),
         (k_of("pipe_x"), sys_k["S_PWC"]),
         (k_of("pipe_a"), sys_k["S_PWC"]),
+        (k_of("valve"), sys_k["S_PWC"]),
     }
 
 
@@ -328,6 +383,36 @@ def test_connections(bundle):
     assert (int(Rel.CONNECTS_TO), a, b) in rels
     assert (int(Rel.CONNECTS_TO), b, a) not in rels
     assert (int(Rel.CONNECTS_TO), x, y) in rels and (int(Rel.CONNECTS_TO), y, x) in rels
+
+
+def test_elements_without_geometry_outside_the_spatial_structure(bundle):
+    _, _, k_of, rels = bundle
+    virtual, frame, beam = k_of("virtual"), k_of("frame"), k_of("beam")
+    assert (int(Rel.BOUNDS), virtual, k_of("space")) in rels
+    assert (int(Rel.IN_ASSEMBLY), beam, frame) in rels
+    placed = {int(Rel.IN_COLLECTION), int(Rel.ON_LEVEL)}
+    assert not any(r[0] in placed and r[1] in (virtual, frame, beam) for r in rels)
+
+
+def test_every_object_has_data(bundle):
+    con, g, _, _ = bundle
+    converted = dict(
+        con.execute(
+            f"""
+            SELECT o.application_id, count(p.path)
+            FROM {g}.eav.objects.parquet') o
+            LEFT JOIN {g}.eav.eav.parquet') e USING (object_index)
+            LEFT JOIN {g}.eav.paths.parquet') p
+                ON p.path_index = e.path_index AND p.path = 'ifcType'
+            GROUP BY 1
+            """
+        ).fetchall()
+    )
+    assert set(converted.values()) == {1}
+    assert {GUIDS["ring_a"], GUIDS["ring_b"]} <= converted.keys()
+    # ports, openings and systems are members of a system here, and not objects
+    left_out = ("port_a", "port_b", "port_opening", "opening", "hvac")
+    assert not converted.keys() & {GUIDS[label] for label in left_out}
 
 
 def test_eav_context_properties(bundle):

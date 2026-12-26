@@ -14,6 +14,7 @@ from __future__ import annotations
 import importlib.metadata
 import logging
 import time
+from itertools import chain
 from typing import cast
 
 from ifcopenshell.entity_instance import entity_instance
@@ -246,17 +247,23 @@ class ImportJob:
 
     def _convert_uncontained(self) -> None:
         num_elements_converted_before = self.num_elements_converted
-        for step_id in list(self._placements):
-            if step_id not in self._placements:
-                continue
-            element = self.ifc_file.by_id(step_id)
+        with_geometry = [self.ifc_file.by_id(step_id) for step_id in self._placements]
+        # ENG-12353: an element without geometry still has data and relations, such as
+        # the virtual element between two rooms.
+        for element in chain(with_geometry, self.ifc_file.by_type("IfcElement")):
             if element.is_a("IfcFeatureElement") or not self._should_convert(element):
                 continue
+            if self.builder.try_get_object(cast(str, element.GlobalId)) is not None:
+                continue
             root = element
+            climbed = {element.id()}  # a file can say that two elements hold each other
             while (parent := product_parent_of(root)) is not None:
                 existing = self.builder.try_get_object(cast(str, parent.GlobalId))
                 if existing is not None and existing.properties_written:
                     break
+                if parent.id() in climbed:
+                    break
+                climbed.add(parent.id())
                 root = parent
             self._convert_element(root, None, None, None)
 
