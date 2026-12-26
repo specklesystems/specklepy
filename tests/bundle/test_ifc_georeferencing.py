@@ -239,7 +239,7 @@ def _foot(f, name, metres):
         "IfcConversionBasedUnit",
         Dimensions=f.create_entity("IfcDimensionalExponents", 1, 0, 0, 0, 0, 0, 0),
         UnitType="LENGTHUNIT",
-        Name=name,
+        **({"Name": name} if name else {}),
         ConversionFactor=f.create_entity(
             "IfcMeasureWithUnit",
             ValueComponent=f.create_entity("IfcLengthMeasure", metres),
@@ -258,6 +258,7 @@ def _foot(f, name, metres):
         ("FOOT", 1200 / 3937, "US survey foot"),
         ("FOOT", 0.304801, "US survey foot"),
         ("US SURVEY FOOT", 0.3048, "US survey foot"),
+        (None, 0.3048, "ft"),
         ("YARD", 0.9144, None),
         ("FOOT", 0.305, None),
     ],

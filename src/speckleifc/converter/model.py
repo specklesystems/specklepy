@@ -153,7 +153,7 @@ def _emit_crs_units(ifc_file: file, map_unit: Any, builder: BundleBuilder) -> No
             metres = _metres_per_unit(unit)
             units = None if metres is None else _crs_unit_of_size(metres)
             # Some files round the size of a survey foot to that of the other foot.
-            if units == "ft" and _crs_unit_of_name(unit.Name) == "US survey foot":
+            if units == "ft" and _crs_unit_of_name(unit.Name or "") == "US survey foot":
                 units = "US survey foot"
     except Exception:
         logger.warning("Failed to read the unit of the projected CRS", exc_info=True)
