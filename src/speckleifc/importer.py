@@ -253,7 +253,11 @@ class ImportJob:
         for element in chain(with_geometry, self.ifc_file.by_type("IfcElement")):
             if element.is_a("IfcFeatureElement") or not self._should_convert(element):
                 continue
-            if self.builder.try_get_object(cast(str, element.GlobalId)) is not None:
+            # Geometry left over: a repeated GlobalId, which _convert logs.
+            if (
+                element.id() not in self._placements
+                and self.builder.try_get_object(element.GlobalId) is not None
+            ):
                 continue
             root = element
             climbed = {element.id()}  # a file can say that two elements hold each other
@@ -261,7 +265,7 @@ class ImportJob:
                 existing = self.builder.try_get_object(cast(str, parent.GlobalId))
                 if existing is not None and existing.properties_written:
                     break
-                if parent.id() in climbed:
+                if parent.id() in climbed or parent.GlobalId is None:
                     break
                 climbed.add(parent.id())
                 root = parent
@@ -397,6 +401,11 @@ class ImportJob:
         if not element.is_a("IfcRoot"):
             logger.debug(
                 "Skipping #%d: %s is not an IfcRoot", element.id(), element.is_a()
+            )
+            return False
+        if element.GlobalId is None:
+            logger.warning(
+                "Skipping #%d: %s has no GlobalId", element.id(), element.is_a()
             )
             return False
         return True

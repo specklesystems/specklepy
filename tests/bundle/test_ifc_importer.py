@@ -165,7 +165,8 @@ def _synthetic_file():
         GlobalId=_guid(),
         RelatingObject=frame,
         RelatedObjects=[
-            f.create_entity("IfcBeam", GlobalId=_named_guid("beam"), Name="Beam")
+            f.create_entity("IfcBeam", GlobalId=_named_guid("beam"), Name="Beam"),
+            f.create_entity("IfcBeam", Name="Part without a GlobalId"),
         ],
     )
 
@@ -181,6 +182,20 @@ def _synthetic_file():
             RelatingObject=whole,
             RelatedObjects=[part],
         )
+
+    # invalid, but no reason to lose the rest of the file
+    f.create_entity(
+        "IfcRelAggregates",
+        GlobalId=_guid(),
+        RelatingObject=f.create_entity("IfcElementAssembly", Name="No id"),
+        RelatedObjects=[
+            f.create_entity("IfcBeam", GlobalId=_named_guid("orphan"), Name="Orphan")
+        ],
+    )
+    # not an IfcElement, so only its geometry gets it imported
+    f.create_entity(
+        "IfcProxy", GlobalId=_named_guid("proxy"), Name="Proxy", ProxyType="PRODUCT"
+    )
 
     # group: wall in a plain IfcGroup
     group = f.create_entity("IfcGroup", GlobalId=_named_guid("group"), Name="G1")
@@ -267,6 +282,7 @@ def _synthetic_file():
 def bundle(tmp_path_factory):
     out = str(tmp_path_factory.mktemp("synthetic"))
     job = ImportJob(_synthetic_file(), out, BASE, _NoProgress())
+    job._placements[job.ifc_file.by_type("IfcProxy")[0].id()] = ([], [])
     job._convert_and_emit()  # no geometry in the synthetic file — skip the pre-pass
     job.builder.build()
 
@@ -409,10 +425,21 @@ def test_every_object_has_data(bundle):
         ).fetchall()
     )
     assert set(converted.values()) == {1}
-    assert {GUIDS["ring_a"], GUIDS["ring_b"]} <= converted.keys()
+    outside = ("ring_a", "ring_b", "orphan", "proxy")
+    assert {GUIDS[label] for label in outside} <= converted.keys()
     # ports, openings and systems are members of a system here, and not objects
     left_out = ("port_a", "port_b", "port_opening", "opening", "hvac")
     assert not converted.keys() & {GUIDS[label] for label in left_out}
+
+
+def test_repeated_guid_outside_the_spatial_structure_is_logged(tmp_path, caplog):
+    f = _synthetic_file()
+    job = ImportJob(f, str(tmp_path), BASE, _NoProgress())
+    repeated = [f.create_entity("IfcBeam", GlobalId=_guid()) for _ in range(2)]
+    repeated[1].GlobalId = repeated[0].GlobalId
+    job._placements.update({beam.id(): ([], []) for beam in repeated})
+    job._convert_and_emit()
+    assert f"#{repeated[1].id()}) is reachable more than once" in caplog.text
 
 
 def test_eav_context_properties(bundle):
