@@ -194,6 +194,46 @@ def test_map_conversion_keeps_the_scale_of_the_source(
     assert rows["modelPlacement.options.mapConversion.scale"][1] == scale
 
 
+def test_map_conversion_without_a_scale_has_a_scale_of_one(tmp_path):
+    f = _georeferenced_file()
+    f.by_type("IfcMapConversion")[0].Scale = None
+    rows = _emit(f, tmp_path)
+    assert rows["modelPlacement.options.mapConversion.scale"][1] == 1.0
+
+
+def test_ifc2x3_map_conversion_keeps_its_scale(tmp_path):
+    f = ifcopenshell.file(schema="IFC2X3")
+    project, unit = _project_with_units(f)
+    unit.Prefix = "MILLI"
+    conversion = {"Eastings": 1000.0, "Northings": 2000.0, "Scale": 0.0009996}
+    f.create_entity(
+        "IfcRelDefinesByProperties",
+        GlobalId=ifcopenshell.guid.new(),
+        RelatedObjects=[project],
+        RelatingPropertyDefinition=f.create_entity(
+            "IfcPropertySet",
+            GlobalId=ifcopenshell.guid.new(),
+            Name="ePSet_MapConversion",
+            HasProperties=[
+                f.create_entity(
+                    "IfcPropertySingleValue",
+                    Name=name,
+                    NominalValue=f.create_entity("IfcReal", value),
+                )
+                for name, value in conversion.items()
+            ],
+        ),
+    )
+    rows = _emit(f, tmp_path)
+    transform = [
+        float(v)
+        for v in rows["modelPlacement.options.mapConversion.transform"][0].split(",")
+    ]
+    assert transform[0] == pytest.approx(0.9996)
+    assert transform[3] == pytest.approx(1000.0)
+    assert rows["modelPlacement.options.mapConversion.scale"][1] == 0.0009996
+
+
 def test_bare_file_emits_baseline_only(tmp_path):
     f = ifcopenshell.file(schema="IFC4")
     _project_with_units(f)
