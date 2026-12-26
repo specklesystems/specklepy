@@ -27,7 +27,7 @@ def convert_object(
     guid = cast(str, element.GlobalId)
     obj = builder.get_or_add_object(guid)
 
-    properties = extract_properties(element)
+    properties = extract_properties(element, property_units=True)
     if storey_name and not element.is_a("IfcBuildingStorey"):
         properties["Building Storey"] = storey_name
     parent = product_parent_of(element)
