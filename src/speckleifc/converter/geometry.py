@@ -88,10 +88,10 @@ def geometry_to_speckle(geometry: Triangulation) -> list[tuple[Mesh, RenderMater
 
 
 def curves_to_speckle(
-    geometry: Triangulation,
-) -> list[tuple[Polyline, RenderMaterial]]:
+    geometry: Triangulation, key: str
+) -> list[tuple[Polyline, RenderMaterial, int]]:
     """Join a curve triangulation's edges into polylines, one per connected run of
-    same-style edges, paired with their material.
+    same-style edges, each with its material and the step id of its curve.
 
     Joining relies on shared vertex indices, so the iterator must weld vertices.
     """
@@ -99,23 +99,24 @@ def curves_to_speckle(
     edges = cast(Sequence[int], geometry.edges)
     verts = cast(Sequence[float], geometry.verts)
     material_ids = cast(Sequence[int], geometry.material_ids)
+    item_ids = cast(Sequence[int], geometry.edges_item_ids)
     EDGE_COUNT = len(edges) // 2
 
-    runs: list[tuple[list[int], int]] = []
+    runs: list[tuple[list[int], int, int]] = []
     for i in range(EDGE_COUNT):
         start, end = edges[2 * i], edges[2 * i + 1]
         material_id = material_ids[i]
         if runs and runs[-1][0][-1] == start and runs[-1][1] == material_id:
             runs[-1][0].append(end)
         else:
-            runs.append(([start, end], material_id))
+            runs.append(([start, end], material_id, item_ids[i]))
 
-    app_id = cast(str, geometry.id)
     result = []
-    for n, (indices, material_id) in enumerate(runs):
+    for n, (indices, material_id, item_id) in enumerate(runs):
         value = [verts[v * 3 + axis] for v in indices for axis in range(3)]
-        polyline = Polyline(value=value, units="m", applicationId=f"{app_id}_crv{n}")
-        result.append((polyline, _material_to_speckle(materials[material_id])))
+        polyline = Polyline(value=value, units="m", applicationId=f"{key}_crv{n}")
+        material = _material_to_speckle(materials[material_id])
+        result.append((polyline, material, item_id))
     return result
 
 

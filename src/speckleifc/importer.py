@@ -222,7 +222,7 @@ class ImportJob:
             step_id = cast(int, shape.id)
             try:
                 definitions = self._definitions.curve_definitions_for(
-                    cast(Triangulation, shape.geometry)
+                    cast(Triangulation, shape.geometry), self.ifc_file.by_id(step_id)
                 )
                 if definitions:
                     matrix = shape.transformation.matrix

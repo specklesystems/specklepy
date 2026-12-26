@@ -12,6 +12,7 @@ from ifcopenshell.geom import file
 from ifcopenshell.ifcopenshell_wrapper import Triangulation
 
 from speckleifc.converter.geometry import curves_to_speckle, geometry_to_speckle
+from speckleifc.converter.grid import label_grid_lines
 from specklepy.bundle.builder import (
     BundleBuilder,
     BundleDefinition,
@@ -74,23 +75,37 @@ class DefinitionManager:
         self._definitions_by_geometry[geometry_id] = definitions
         return definitions
 
-    def curve_definitions_for(self, geometry: Triangulation) -> list[BundleDefinition]:
-        geometry_id = "crv:" + cast(str, geometry.id)
-        cached = self._definitions_by_geometry.get(geometry_id)
+    def curve_definitions_for(
+        self, geometry: Triangulation, product: entity_instance
+    ) -> list[BundleDefinition]:
+        key = cast(str, geometry.id)
+        is_grid = product.is_a("IfcGrid")
+        if is_grid:
+            # two grids can share a drawing, and each has its own names for the lines
+            key = f"{key}_{product.id()}"
+        cached = self._definitions_by_geometry.get(f"crv:{key}")
         if cached is not None:
             return cached
 
-        definitions = self._add_definitions(curves_to_speckle(geometry))
-        self._definitions_by_geometry[geometry_id] = definitions
+        curves = curves_to_speckle(geometry, key)
+        lines = {cast(str, line.applicationId): curve for line, _, curve in curves}
+        definitions = self._add_definitions(
+            [(line, material) for line, material, _ in curves],
+            label_grid_lines(product, lines) if is_grid else None,
+        )
+        self._definitions_by_geometry[f"crv:{key}"] = definitions
         return definitions
 
     def _add_definitions(
-        self, geometries: list[tuple[Any, RenderMaterial]]
+        self,
+        geometries: list[tuple[Any, RenderMaterial]],
+        labels: dict[str, str] | None = None,
     ) -> list[BundleDefinition]:
         definitions: list[BundleDefinition] = []
         for geometry, material in geometries:
             geometry_key = geometry.applicationId
             assert geometry_key is not None
+            name = (labels or {}).get(geometry_key, geometry_key)
             handle = self._materials.get_or_add(material, geometry_key)
 
             def populate(
@@ -104,9 +119,7 @@ class DefinitionManager:
                 ).material = handle
 
             definitions.append(
-                self._builder.get_or_add_definition(
-                    geometry_key, geometry_key, populate
-                )
+                self._builder.get_or_add_definition(geometry_key, name, populate)
             )
         return definitions
 
