@@ -206,6 +206,7 @@ class ImportJob:
             product
             for product in self.ifc_file.by_type("IfcProduct")
             if product.Representation is not None
+            and product.GlobalId is not None
             and product.id() not in with_body
             and not product.is_a("IfcFeatureElement")
             and not product.is_a("IfcAnnotation")
@@ -292,6 +293,19 @@ class ImportJob:
         parent_object: BundleObject | None,
         parent_element: entity_instance | None,
     ) -> None:
+        if element.GlobalId is None:
+            # ENG-12391: invalid, but no reason to lose what hangs under it
+            logger.warning(
+                "Skipping #%d: %s has no GlobalId", element.id(), element.is_a()
+            )
+            self._placements.pop(element.id(), None)
+            for child in get_children(element):
+                if self._should_convert(child):
+                    self._convert_element(
+                        child, parent_container, parent_object, parent_element
+                    )
+            return
+
         guid = cast(str, element.GlobalId)
         existing = self.builder.try_get_object(guid)
         if existing is not None and existing.properties_written:

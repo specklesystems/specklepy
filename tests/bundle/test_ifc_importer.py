@@ -5,6 +5,8 @@ system label folding, and the double-reachable-element policy."""
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import duckdb
 import pytest
 
@@ -448,6 +450,53 @@ def _application_ids(bundle) -> set[str]:
     con, g, _, _ = bundle
     rows = con.execute(f"SELECT application_id FROM {g}.eav.objects.parquet')")
     return {row[0] for row in rows.fetchall()}
+
+
+@pytest.mark.parametrize(
+    "label", ["project", "site", "storey", "space", "assembly", "member", "wall"]
+)
+def test_only_what_has_no_guid_is_left_out(bundle, label, tmp_path, caplog):
+    text = _synthetic_file().to_string().replace(f"'{GUIDS[label]}'", "$")
+    without = _import(ifcopenshell.file.from_string(text), str(tmp_path))
+    assert _application_ids(without) == _application_ids(bundle) - {GUIDS[label]}
+    assert "has no GlobalId" in caplog.text
+
+
+def test_geometry_without_a_guid_does_not_stop_the_import(tmp_path, monkeypatch):
+    # with more than one thread the geometry iterator would wait forever, not raise
+    monkeypatch.setattr("multiprocessing.cpu_count", lambda: 1)
+    path = Path(__file__).parent / "fixtures" / "cube_with_distribution_system.ifc"
+    f = ifcopenshell.open(str(path))
+    cube = next(p for p in f.by_type("IfcProduct") if p.Representation)
+    body = cube.Representation.Representations[0]
+    line = f.create_entity(
+        "IfcPolyline",
+        [f.create_entity("IfcCartesianPoint", (x, 0.0, 0.0)) for x in (0.0, 1.0)],
+    )
+    curves = f.create_entity(
+        "IfcShapeRepresentation",
+        ContextOfItems=body.ContextOfItems,
+        RepresentationIdentifier="Axis",
+        RepresentationType="GeometricCurveSet",
+        Items=[f.create_entity("IfcGeometricCurveSet", [line])],
+    )
+    for representation in (body, curves):
+        f.create_entity(
+            "IfcBuildingElementProxy",
+            ObjectPlacement=cube.ObjectPlacement,
+            Representation=f.create_entity(
+                "IfcProductDefinitionShape", Representations=[representation]
+            ),
+        )
+
+    job = ImportJob(f, str(tmp_path), BASE, _NoProgress())
+    job.run()
+
+    assert (job.geometries_count, job.curve_geometries_count) == (1, 0)
+    rows = duckdb.sql(
+        f"SELECT application_id FROM '{tmp_path}/{BASE}.eav.objects.parquet'"
+    )
+    assert (cube.GlobalId,) in rows.fetchall()
 
 
 def test_every_object_has_data(bundle):
