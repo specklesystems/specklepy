@@ -7,6 +7,7 @@ from typing import cast
 
 from ifcopenshell.entity_instance import entity_instance
 
+from speckleifc.converter.grid import extract_grid_axes
 from speckleifc.property_extraction import extract_properties
 from specklepy.bundle.builder import BundleBuilder, BundleDefinition, BundleObject
 
@@ -30,6 +31,10 @@ def convert_object(
     properties = extract_properties(element, property_units=True)
     if storey_name and not element.is_a("IfcBuildingStorey"):
         properties["Building Storey"] = storey_name
+    if element.is_a("IfcGrid"):
+        axes = extract_grid_axes(element)
+        if axes:
+            properties["Grid Axes"] = axes
     parent = product_parent_of(element)
     if parent is not None:
         properties["parentApplicationId"] = parent.GlobalId
