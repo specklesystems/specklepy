@@ -257,6 +257,7 @@ def _foot(f, name, metres):
         ("US SURVEY FOOT", 1200 / 3937, "US survey foot"),
         ("FOOT", 1200 / 3937, "US survey foot"),
         ("FOOT", 0.304801, "US survey foot"),
+        ("US SURVEY FOOT", 0.3048, "US survey foot"),
         ("YARD", 0.9144, None),
         ("FOOT", 0.305, None),
     ],
@@ -279,6 +280,28 @@ def test_missing_map_unit_is_the_length_unit_of_the_project(tmp_path):
     f.by_type("IfcProjectedCRS")[0].MapUnit = None
     rows = _emit(f, tmp_path)
     assert rows["crs.units"][0] == "mm"
+
+
+def test_map_unit_of_a_chain_of_units(tmp_path):
+    f = _georeferenced_file()
+    unit = _foot(f, "YARD", 3.0)
+    unit.ConversionFactor.UnitComponent = _foot(f, "FOOT", 304.8)
+    millimetre = f.create_entity(
+        "IfcSIUnit", UnitType="LENGTHUNIT", Name="METRE", Prefix="MILLI"
+    )
+    unit.ConversionFactor.UnitComponent.ConversionFactor.UnitComponent = millimetre
+    f.by_type("IfcProjectedCRS")[0].MapUnit = unit
+    rows = _emit(f, tmp_path)
+    assert rows["crs.metresPerUnit"][1] == pytest.approx(0.9144)
+
+
+def test_no_map_unit_and_no_length_unit(tmp_path, caplog):
+    f = _georeferenced_file()
+    f.by_type("IfcProjectedCRS")[0].MapUnit = None
+    f.by_type("IfcProject")[0].UnitsInContext = None
+    rows = _emit(f, tmp_path)
+    assert not {"crs.units", "crs.metresPerUnit"} & rows.keys()
+    assert "unit of the projected CRS" in caplog.text
 
 
 def test_geographic_crs_has_no_length_unit(tmp_path):
@@ -308,6 +331,8 @@ def test_map_unit_without_a_size_is_left_out(tmp_path, caplog):
         ("METRE", "m"),
         ("Feet", "ft"),
         ("US survey foot", "US survey foot"),
+        ("Millimeters", "mm"),
+        ("US_SURVEY_FOOT", "US survey foot"),
         ("Klafter", None),
         ("", "mm"),
         (None, "mm"),

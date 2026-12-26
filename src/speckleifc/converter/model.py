@@ -38,7 +38,9 @@ _CRS_UNIT_NAMES = {
     "METRE": "m",
     "METER": "m",
     "MILLIMETRE": "mm",
+    "MILLIMETER": "mm",
     "CENTIMETRE": "cm",
+    "CENTIMETER": "cm",
     "FT": "ft",
     "FOOT": "ft",
     "FEET": "ft",
@@ -140,14 +142,19 @@ def _emit_crs(ifc_file: file, builder: BundleBuilder) -> None:
 def _emit_crs_units(ifc_file: file, map_unit: Any, builder: BundleBuilder) -> None:
     try:
         # IFC reads coordinates without a MapUnit in the project's length unit.
-        unit = map_unit or get_project_unit(ifc_file, "LENGTHUNIT")
+        unit = map_unit
+        if unit is None or unit == "":
+            unit = get_project_unit(ifc_file, "LENGTHUNIT")
         if isinstance(unit, str):
             # IFC2X3 has a property with the name of the unit. IFC's foot is 0.3048 m.
             metres = None
-            units = _CRS_UNIT_NAMES.get(unit.strip().upper())
+            units = _crs_unit_of_name(unit)
         else:
             metres = _metres_per_unit(unit)
             units = None if metres is None else _crs_unit_of_size(metres)
+            # Some files round the size of a survey foot to that of the other foot.
+            if units == "ft" and _crs_unit_of_name(unit.Name) == "US survey foot":
+                units = "US survey foot"
     except Exception:
         logger.warning("Failed to read the unit of the projected CRS", exc_info=True)
         return
@@ -170,6 +177,11 @@ def _metres_per_unit(unit: entity_instance) -> float | None:
         metres *= unit.ConversionFactor.ValueComponent.wrappedValue
         unit = unit.ConversionFactor.UnitComponent
     return None
+
+
+def _crs_unit_of_name(name: str) -> str | None:
+    key = name.strip().upper().replace("_", " ")
+    return _CRS_UNIT_NAMES.get(key) or _CRS_UNIT_NAMES.get(key.removesuffix("S"))
 
 
 def _crs_unit_of_size(metres: float) -> str | None:
