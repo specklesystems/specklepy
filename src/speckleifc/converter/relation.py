@@ -126,6 +126,9 @@ def _link_rooms(
             if door is None:
                 continue
             scope = door.k
+        # a room that holds another of the sides is not a side of its own
+        wholes = {whole for side in sides for whole in _wholes_of(ifc_file.by_id(side))}
+        sides = {side: room for side, room in sides.items() if side not in wholes}
         rooms = [room for room in sides.values() if room is not None]
         pair = frozenset(room.k for room in rooms)
         # with more than two, the file does not say which are open to each other
@@ -135,6 +138,18 @@ def _link_rooms(
         a, b = rooms
         a.connect_to(b, scope)
         b.connect_to(a, scope)
+
+
+def _wholes_of(element: entity_instance) -> set[int]:
+    wholes: set[int] = set()
+    todo = [element]
+    while todo:
+        for rel in getattr(todo.pop(), "Decomposes", None) or []:
+            whole = rel.RelatingObject
+            if whole is not None and whole.id() not in wholes:
+                wholes.add(whole.id())
+                todo.append(whole)
+    return wholes
 
 
 def _owner_of_port(port: entity_instance | None) -> entity_instance | None:

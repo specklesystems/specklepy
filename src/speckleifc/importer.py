@@ -80,6 +80,8 @@ class ImportJob:
 
         self._placements: dict[int, Placement] = {}
         """step id → placement, filled by the geometry pre-pass"""
+        self._skipped: set[int] = set()
+        """step ids of the elements without a GlobalId"""
         self._current_level = None
         self._current_storey_name: str | None = None
         self._current_room: BundleObject | None = None
@@ -254,7 +256,11 @@ class ImportJob:
             if element.is_a("IfcFeatureElement") or not self._should_convert(element):
                 continue
             root = element
+            climbed: set[int] = set()
             while (parent := product_parent_of(root)) is not None:
+                if parent.id() in climbed:  # wholes that hold each other
+                    break
+                climbed.add(parent.id())
                 existing = self.builder.try_get_object(cast(str, parent.GlobalId))
                 if existing is not None and existing.properties_written:
                     break
@@ -294,11 +300,13 @@ class ImportJob:
         parent_element: entity_instance | None,
     ) -> None:
         if element.GlobalId is None:
+            if element.id() in self._skipped:
+                return
+            self._skipped.add(element.id())
             # ENG-12391: invalid, but no reason to lose what hangs under it
             logger.warning(
                 "Skipping #%d: %s has no GlobalId", element.id(), element.is_a()
             )
-            self._placements.pop(element.id(), None)
             for child in get_children(element):
                 if self._should_convert(child):
                     self._convert_element(

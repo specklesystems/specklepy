@@ -248,15 +248,22 @@ def _synthetic_file():
     )
     not_converted = f.create_entity("IfcSpace", GlobalId=_guid())
     same_guid = f.create_entity("IfcSpace", GlobalId=_named_guid("room_d"))
-    door_2, door_3 = (
+    part = f.create_entity("IfcSpace", GlobalId=_named_guid("room_a_part"))
+    f.create_entity(
+        "IfcRelAggregates",
+        GlobalId=_guid(),
+        RelatingObject=rooms[0],
+        RelatedObjects=[part],
+    )
+    door_2, door_3, door_4, door_5 = (
         f.create_entity("IfcDoor", GlobalId=_named_guid(label), Name=label)
-        for label in ("door_2", "door_3")
+        for label in ("door_2", "door_3", "door_4", "door_5")
     )
     f.create_entity(
         "IfcRelContainedInSpatialStructure",
         GlobalId=_guid(),
         RelatingStructure=storey,
-        RelatedElements=[door_2, door_3],
+        RelatedElements=[door_2, door_3, door_4, door_5],
     )
     loose_door = f.create_entity("IfcDoor", GlobalId=_named_guid("loose_door"))
     virtual = [
@@ -274,6 +281,8 @@ def _synthetic_file():
         (door, [*rooms[:2], rooms[1]]),
         (door_2, rooms[:2]),
         (door_3, rooms[1:]),
+        (door_4, [rooms[0], part]),
+        (door_5, [part, rooms[0], rooms[1]]),
         (loose_door, rooms[2:]),
     ):
         for room in sides:
@@ -437,11 +446,16 @@ def test_connection_is_scoped_by_the_one_system_it_is_in(bundle):
 def test_doors_and_open_boundaries_link_their_two_rooms(bundle):
     con, g, k_of, _ = bundle
     a, b, c, d = (k_of(f"room_{n}") for n in "abcd")
-    links = [link for link in _connections(bundle) if link[0] in {a, b, c, d}]
+    part = k_of("room_a_part")
+    links = [link for link in _connections(bundle) if link[0] in {a, b, c, d, part}]
+    # a room and its own part are not two sides
     assert links == sorted(
-        (*pair, scope)
-        for pair in ((a, b), (b, a))
-        for scope in (0, k_of("door"), k_of("door_2"))
+        [
+            (*pair, scope)
+            for pair in ((a, b), (b, a))
+            for scope in (0, k_of("door"), k_of("door_2"))
+        ]
+        + [(part, b, k_of("door_5")), (b, part, k_of("door_5"))]
     )
     assert not _application_ids(bundle) & {GUIDS["virtual_0"], GUIDS["loose_door"]}
 
@@ -462,6 +476,48 @@ def test_only_what_has_no_guid_is_left_out(bundle, label, tmp_path, caplog):
     assert "has no GlobalId" in caplog.text
 
 
+def _hold_each_other(f, *ids: dict):
+    a, b = (f.create_entity("IfcElementAssembly", **id) for id in ids)
+    for whole, part in ((a, b), (b, a)):
+        f.create_entity(
+            "IfcRelAggregates",
+            GlobalId=_guid(),
+            RelatingObject=whole,
+            RelatedObjects=[part],
+        )
+    return a
+
+
+def test_elements_without_a_guid_that_hold_each_other(bundle, tmp_path):
+    f = _synthetic_file()
+    f.create_entity(
+        "IfcRelContainedInSpatialStructure",
+        GlobalId=_guid(),
+        RelatingStructure=f.by_type("IfcBuildingStorey")[0],
+        RelatedElements=[_hold_each_other(f, {}, {})],
+    )
+    assert _application_ids(_import(f, str(tmp_path))) == _application_ids(bundle)
+
+
+def test_part_of_elements_that_hold_each_other(tmp_path):
+    f = _synthetic_file()
+    whole = _hold_each_other(
+        f, {"GlobalId": _named_guid("whole_a")}, {"GlobalId": _named_guid("whole_b")}
+    )
+    part = f.create_entity("IfcWall", GlobalId=_named_guid("loop_part"))
+    f.create_entity(
+        "IfcRelAggregates",
+        GlobalId=_guid(),
+        RelatingObject=whole,
+        RelatedObjects=[part],
+    )
+    job = ImportJob(f, str(tmp_path), BASE, _NoProgress())
+    job._placements[part.id()] = ([1.0] * 16, [])  # as if it had geometry
+    job._convert_uncontained()
+    for label in ("whole_a", "whole_b", "loop_part"):
+        assert job.builder.try_get_object(GUIDS[label]).properties_written
+
+
 def test_geometry_without_a_guid_does_not_stop_the_import(tmp_path, monkeypatch):
     # with more than one thread the geometry iterator would wait forever, not raise
     monkeypatch.setattr("multiprocessing.cpu_count", lambda: 1)
@@ -480,9 +536,14 @@ def test_geometry_without_a_guid_does_not_stop_the_import(tmp_path, monkeypatch)
         RepresentationType="GeometricCurveSet",
         Items=[f.create_entity("IfcGeometricCurveSet", [line])],
     )
-    for representation in (body, curves):
+    for cls, id, representation in (
+        ("IfcBuildingElementProxy", {}, body),
+        ("IfcBuildingElementProxy", {}, curves),
+        ("IfcOpeningElement", {"GlobalId": _guid()}, body),
+    ):
         f.create_entity(
-            "IfcBuildingElementProxy",
+            cls,
+            **id,
             ObjectPlacement=cube.ObjectPlacement,
             Representation=f.create_entity(
                 "IfcProductDefinitionShape", Representations=[representation]
