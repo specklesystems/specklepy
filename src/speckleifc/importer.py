@@ -39,7 +39,7 @@ from speckleifc.converter.node import (
     SystemManager,
 )
 from speckleifc.converter.object import Placement, convert_object, product_parent_of
-from speckleifc.converter.points import POINT_ITEMS, product_point_geometries
+from speckleifc.converter.points import POINT_ITEMS, point_geometries, point_items
 from speckleifc.ifc_geometry_processing import (
     all_contexts,
     contexts_for_3d_representations,
@@ -246,8 +246,9 @@ class ImportJob:
                 )
 
     def _store_points(self, product: entity_instance, reader: ItemReader) -> None:
-        geometries = product_point_geometries(product, reader, lambda: self._unit_scale)
-        if geometries:
+        items = point_items(product, reader)
+        if items:
+            geometries = point_geometries(product, items, self._unit_scale)
             transform = self._transform_of(product)
             definitions = self._definitions.point_definitions_for(geometries)
             self._store_placement(product.id(), transform, definitions)

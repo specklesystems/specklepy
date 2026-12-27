@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
-
 import numpy as np
 from ifcopenshell.entity_instance import entity_instance
 
@@ -14,8 +12,8 @@ from specklepy.objects.other import RenderMaterial
 _DEFAULT_DIFFUSE = (
     (255 << 24) | (round(0.7 * 255) << 16) | (round(0.7 * 255) << 8) | round(0.7 * 255)
 )
-# Structural tools store a beam centre of gravity and a reference point this way.
 POINT_ITEMS = ("IfcCartesianPoint", "IfcCartesianPointList3D")
+# Structural tools store a beam centre of gravity and a reference point this way.
 _SKIP_POINT_IDENTIFIERS = frozenset({"cog"})
 _STRUCTURAL_REFERENCE_CLASSES = (
     "IfcBeam",
@@ -39,15 +37,11 @@ def default_point_material() -> RenderMaterial:
     )
 
 
-def product_point_geometries(
-    product: entity_instance, reader: ItemReader, read_unit_scale: Callable[[], float]
+def point_geometries(
+    product: entity_instance, items: list[PlacedItem], unit_scale: float
 ) -> list[Point | PointCloud]:
-    """Local-metre Point or PointCloud for each point item of ``product``."""
+    """Local-metre Point or PointCloud for each of the ``point_items``."""
     geometries: list[Point | PointCloud] = []
-    items = _point_items(product, reader)
-    if not items:
-        return geometries
-    unit_scale = read_unit_scale()
     for item, transform in items:
         points = _placed_points(item, in_metres(transform, unit_scale), unit_scale)
         if not points:
@@ -62,7 +56,7 @@ def product_point_geometries(
     return geometries
 
 
-def _point_items(product: entity_instance, reader: ItemReader) -> list[PlacedItem]:
+def point_items(product: entity_instance, reader: ItemReader) -> list[PlacedItem]:
     found: list[PlacedItem] = []
     for shape in product.Representation.Representations or ():
         identifier = (shape.RepresentationIdentifier or "").lower()

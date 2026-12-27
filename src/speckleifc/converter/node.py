@@ -19,6 +19,7 @@ from speckleifc.converter.geometry import (
     curve_ids,
     curves_to_speckle,
     geometry_to_speckle,
+    mapped_curve_colours,
 )
 from speckleifc.converter.grid import label_grid_lines
 from speckleifc.converter.points import default_point_material
@@ -89,6 +90,7 @@ class DefinitionManager:
         self._definitions_by_content: dict[bytes, list[BundleDefinition]] = {}
         self.empty_meshes_skipped = 0
         self.oversized_curves_skipped = 0
+        self._mapped_colours: tuple[int, dict[int, int | None]] = (0, {})
 
     def definitions_for(self, geometry: Triangulation) -> list[BundleDefinition]:
         geometry_id = cast(str, geometry.id)
@@ -129,7 +131,12 @@ class DefinitionManager:
 
         oversized = [0]
         curves = curves_to_speckle(
-            geometry, key, ifc_file, product, placement, oversized
+            geometry,
+            key,
+            ifc_file,
+            self._mapped_colours_of(product),
+            placement,
+            oversized,
         )
         self.oversized_curves_skipped += oversized[0]
         labels: dict[str, str] = {}
@@ -142,6 +149,12 @@ class DefinitionManager:
         definitions = self._add_definitions(curves, labels)
         self._definitions_by_geometry[cache_key] = definitions
         return definitions
+
+    def _mapped_colours_of(self, product: entity_instance) -> dict[int, int | None]:
+        """Kept for the last product, whose curves can come one at a time."""
+        if self._mapped_colours[0] != product.id():
+            self._mapped_colours = (product.id(), mapped_curve_colours(product))
+        return self._mapped_colours[1]
 
     def point_definitions_for(
         self, geometries: list[Point | PointCloud]

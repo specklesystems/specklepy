@@ -129,7 +129,7 @@ def curves_to_speckle(
     geometry: Triangulation | CurveDrawing,
     key: str | None = None,
     ifc_file: file | None = None,
-    product: entity_instance | None = None,
+    mapped_colours: dict[int, int | None] | None = None,
     placement: Sequence[float] | None = None,
     oversized: list[int] | None = None,
 ) -> list[tuple[Polyline, RenderMaterial]]:
@@ -144,12 +144,11 @@ def curves_to_speckle(
     key = key or cast(str, geometry.id)
     result = []
     runs = _usable_runs(geometry, ifc_file, placement, oversized)
-    mapped_colours = _mapped_curve_colours(product)
     for n, (indices, material_id, curve_id) in runs:
         value = [verts[v * 3 + axis] for v in indices for axis in range(3)]
         polyline = Polyline(value=value, units="m", applicationId=f"{key}_crv{n}")
         material = _curve_style_material(
-            ifc_file, curve_id, mapped_colours
+            ifc_file, curve_id, mapped_colours or {}
         ) or _material_to_speckle(materials[material_id])
         result.append((polyline, material))
     return result
@@ -291,7 +290,7 @@ def _styled_curve_colour(item: entity_instance) -> int | None:
     return None
 
 
-def _mapped_curve_colours(product: entity_instance | None) -> dict[int, int | None]:
+def mapped_curve_colours(product: entity_instance | None) -> dict[int, int | None]:
     """Colour of each curve that this product draws through a styled IfcMappedItem.
 
     Another product that shares the map can style the same curve differently. A
