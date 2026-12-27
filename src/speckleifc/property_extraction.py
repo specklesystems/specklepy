@@ -20,19 +20,29 @@ UNIT_MAPPING = {
 
 
 class ExportHints:
-    """IFC types of single values, keyed by the eav path flatten writes."""
+    """IFC types and dotted set names, keyed by the eav path flatten writes."""
 
     def __init__(self) -> None:
         self._types: dict[str, set[str]] = {}
+        self._set_names: dict[str, str] = {}
 
     def note_single(self, path: str, ifc_type: str) -> None:
         self._types.setdefault(path, set()).add(ifc_type)
+
+    def note_set(self, set_path: str, name: object) -> None:
+        if isinstance(name, str) and "." in name:
+            self._set_names[set_path] = name
 
     def write_value_types(self, builder: object) -> None:
         add = builder.add_model_property
         for path, types in self._types.items():
             if len(types) == 1:
                 add(f"ifc.valueType.{path}", next(iter(types)))
+
+    def write_set_names(self, builder: object) -> None:
+        add = builder.add_model_property
+        for set_path, name in self._set_names.items():
+            add(f"ifc.setName.{set_path}", name)
 
 
 def extract_properties(
@@ -378,8 +388,13 @@ def _note_kept_hints(
         types_by_set = kept_types.get(group, {})
         for set_name in sets:
             set_path = f"properties.{group}.{set_name}"
+            hints.note_set(set_path, set_name)
             for prop_name, ifc_type in types_by_set.get(set_name, {}).items():
                 hints.note_single(f"{set_path}.{prop_name}", ifc_type)
+    quantities = properties.get("Quantities")
+    if isinstance(quantities, dict):
+        for set_name in quantities:
+            hints.note_set(f"properties.Quantities.{set_name}", set_name)
 
 
 def _get_properties(

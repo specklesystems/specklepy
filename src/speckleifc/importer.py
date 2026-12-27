@@ -156,6 +156,7 @@ class ImportJob:
         emit_source_unit(self.ifc_file, self.builder)
         emit_georeferencing(self.ifc_file, self.builder)
         self._hints.write_value_types(self.builder)
+        self._hints.write_set_names(self.builder)
 
         keys = [SceneViewKey.rel(Rel.ON_LEVEL)] if self._levels.has_levels else []
         self.builder.scene_view(
