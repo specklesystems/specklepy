@@ -4,7 +4,9 @@ materials, definitions, levels, systems and groups — each writing through the
 
 from __future__ import annotations
 
+import hashlib
 import logging
+import struct
 from collections import defaultdict
 from typing import Any, cast
 
@@ -18,6 +20,7 @@ from speckleifc.converter.geometry import (
     geometry_to_speckle,
 )
 from speckleifc.converter.grid import label_grid_lines
+from specklepy.bundle import sgeo
 from specklepy.bundle.builder import (
     BundleBuilder,
     BundleDefinition,
@@ -26,6 +29,7 @@ from specklepy.bundle.builder import (
     BundleObject,
 )
 from specklepy.bundle.spec import Level, Material
+from specklepy.objects.geometry import Mesh
 from specklepy.objects.other import RenderMaterial
 
 logger = logging.getLogger(__name__)
@@ -53,15 +57,34 @@ class MaterialManager:
         )
 
 
+def _feed(digest: Any, data: bytes) -> None:
+    digest.update(struct.pack("<I", len(data)))
+    digest.update(data)
+
+
+def _solid_content_key(meshes: list[tuple[Mesh, RenderMaterial]]) -> bytes:
+    digest = hashlib.sha256()
+    digest.update(struct.pack("<I", len(meshes)))
+    for mesh, material in meshes:
+        _feed(digest, sgeo.encode(mesh))
+        _feed(digest, material.name.encode())
+        digest.update(struct.pack("<q", int(material.diffuse)))
+        digest.update(struct.pack("<d", float(material.opacity)))
+    return digest.digest()
+
+
 class DefinitionManager:
-    """DEFINITION nodes: one definition per non-empty style mesh, interned once per
-    triangulation (permissive-shape-reuse hands the same triangulation to every
-    element sharing a representation)."""
+    """DEFINITION nodes: one definition per non-empty style mesh. Solids intern by
+    a SHA-256 of the written mesh and material, because IfcOpenShell gives a new
+    geometry.id to each representation even when several products share one solid
+    (ENG-12421). Length-prefixed fields keep two different mesh lists from hashing
+    as the same input, and the digest keeps the import from holding every blob."""
 
     def __init__(self, builder: BundleBuilder, materials: MaterialManager) -> None:
         self._builder = builder
         self._materials = materials
         self._definitions_by_geometry: dict[str, list[BundleDefinition]] = {}
+        self._definitions_by_content: dict[bytes, list[BundleDefinition]] = {}
         self.empty_meshes_skipped = 0
 
     def definitions_for(self, geometry: Triangulation) -> list[BundleDefinition]:
@@ -76,7 +99,11 @@ class DefinitionManager:
                 self.empty_meshes_skipped += 1
                 continue
             meshes.append((mesh, material))
-        definitions = self._add_definitions(meshes)
+        content_key = _solid_content_key(meshes)
+        definitions = self._definitions_by_content.get(content_key)
+        if definitions is None:
+            definitions = self._add_definitions(meshes)
+            self._definitions_by_content[content_key] = definitions
         self._definitions_by_geometry[geometry_id] = definitions
         return definitions
 
