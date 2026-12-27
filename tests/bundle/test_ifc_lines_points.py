@@ -1492,3 +1492,19 @@ def test_a_malformed_value_beside_a_line_does_not_fail_the_import(model, sound, 
     model.run()
 
     assert model.displayed(CUBE_GUID)
+
+
+def test_a_product_that_shares_its_global_id_shows_its_own_point(model):
+    # the points are read in file order, and the element in the tree is kept
+    outside, inside = (
+        model.product(
+            "IfcBuildingElementProxy",
+            [_in_model(model, model.point(x, 0, 0))],
+            container=in_tree,
+        )
+        for x, in_tree in ((1000, False), (2000, True))
+    )
+    inside.GlobalId = outside.GlobalId
+    model.run()
+
+    assert _points(model, inside.GlobalId) == [pytest.approx((2, 0, 0))]

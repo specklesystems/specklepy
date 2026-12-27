@@ -55,7 +55,8 @@ def point_geometries(
             if item.is_a("IfcCartesianPoint")
             else PointCloud(points=points, units="m")
         )
-        geometry.applicationId = f"{product.GlobalId}_pt{len(geometries)}"
+        # Not the GlobalId, which a malformed file can give to two products.
+        geometry.applicationId = f"{product.id()}_pt{len(geometries)}"
         geometries.append(geometry)
     return geometries
 
