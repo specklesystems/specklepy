@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Iterable, Iterator
+from functools import cached_property
 
+import ifcopenshell.geom
 import numpy as np
+from ifcopenshell import file
 from ifcopenshell.entity_instance import entity_instance
-from ifcopenshell.util.placement import (
-    get_axis2placement,
-    get_local_placement,
-    get_mappeditem_transformation,
-)
+from ifcopenshell.util.unit import calculate_unit_scale
+
+logger = logging.getLogger(__name__)
 
 PlacedItem = tuple[entity_instance, np.ndarray]
 
@@ -22,12 +24,17 @@ class ItemReader:
     costs one look however often it is used, and its transform is never read.
     """
 
-    def __init__(self, *ifc_classes: str) -> None:
+    def __init__(self, ifc_file: file, *ifc_classes: str) -> None:
+        self._file = ifc_file
         self._classes = ifc_classes
         self._maps_with_items: dict[int, bool] = {}
 
+    @cached_property
+    def unit_scale(self) -> float:
+        return float(calculate_unit_scale(self._file))
+
     def read(self, items: Iterable[entity_instance] | None) -> list[PlacedItem]:
-        """Transforms are in the length unit of the file."""
+        """Transforms are in metres."""
         return list(self._walk(items, np.eye(4)))
 
     def _walk(
@@ -41,9 +48,16 @@ class ItemReader:
             elif item.is_a("IfcMappedItem"):
                 mapped = mapped_representation(item)
                 if mapped is not None and self._holds_items(mapped):
-                    yield from self._walk(
-                        mapped.Items, transform @ _mapped_item_transform(item)
-                    )
+                    try:
+                        own = self._mapped_item_transform(item)
+                    except Exception:
+                        logger.warning("Left out mapped item #%d", item.id())
+                        continue
+                    yield from self._walk(mapped.Items, transform @ own)
+
+    def _mapped_item_transform(self, item: entity_instance) -> np.ndarray:
+        target = _operator_matrix(item.MappingTarget, self.unit_scale)
+        return target @ _placement_matrix(item.MappingSource.MappingOrigin)
 
     def _is_wanted(self, item: entity_instance) -> bool:
         return any(item.is_a(ifc_class) for ifc_class in self._classes)
@@ -73,46 +87,56 @@ def mapped_representation(item: entity_instance) -> entity_instance | None:
     return None if source is None else source.MappedRepresentation
 
 
-def in_metres(transform: np.ndarray, unit_scale: float) -> np.ndarray:
-    scaled = transform.copy()
-    scaled[:3, 3] *= unit_scale
-    return scaled
+def product_placement(product: entity_instance) -> list[float]:
+    """Row-major, in metres."""
+    placement = product.ObjectPlacement
+    matrix = np.eye(4) if placement is None else _placement_matrix(placement)
+    return matrix.reshape(-1).tolist()
 
 
-def product_placement_metres(
-    product: entity_instance, unit_scale: float
-) -> list[float]:
-    matrix = np.array(get_local_placement(product.ObjectPlacement), dtype=float)
-    return in_metres(matrix, unit_scale).reshape(-1).tolist()
+def _placement_matrix(placement: entity_instance) -> np.ndarray:
+    # ifcopenshell.util.placement shears or divides by zero when the axes are not
+    # perpendicular, where the shapes beside this item come out right.
+    shape = ifcopenshell.geom.create_shape(ifcopenshell.geom.settings(), placement)
+    matrix = np.array(shape.matrix, dtype=float).reshape(4, 4, order="F")
+    if not np.isfinite(matrix).all():
+        raise ValueError(f"No finite placement in #{placement.id()}")
+    return matrix
 
 
-def _mapped_item_transform(item: entity_instance) -> np.ndarray:
-    target = item.MappingTarget
-    if target.is_a("IfcCartesianTransformationOperator3D"):
-        return get_mappeditem_transformation(item)
-    # get_mappeditem_transformation gives None for a 2D operator.
-    origin = get_axis2placement(item.MappingSource.MappingOrigin)
-    return _operator_2d(target) @ origin
-
-
-def _operator_2d(operator: entity_instance) -> np.ndarray:
-    axis1 = operator.Axis1.DirectionRatios if operator.Axis1 else None
-    axis2 = operator.Axis2.DirectionRatios if operator.Axis2 else None
-    if axis1 is not None:
-        x = np.array(axis1[:2], dtype=float)
-    elif axis2 is not None:
-        x = np.array((axis2[1], -axis2[0]), dtype=float)
-    else:
-        x = np.array((1.0, 0.0))
-    x /= np.linalg.norm(x)
-    y = np.array((-x[1], x[0]))
-    if axis2 is not None and np.dot(y, axis2[:2]) < 0:
+def _operator_matrix(operator: entity_instance, unit_scale: float) -> np.ndarray:
+    """An IfcCartesianTransformationOperator, which IfcOpenShell only applies inside
+    a shape."""
+    z = _unit(_direction(operator, "Axis3", (0.0, 0.0, 1.0)))
+    x = _direction(operator, "Axis1", (1.0, 0.0, 0.0))
+    x = x - np.dot(x, z) * z
+    if np.linalg.norm(x) < 1e-9:
+        x = np.cross((0.0, 1.0, 0.0), z)
+    x = _unit(x)
+    y = np.cross(z, x)
+    if np.dot(y, _direction(operator, "Axis2", tuple(y))) < 0:
         y = -y
 
     scale = 1.0 if operator.Scale is None else operator.Scale
     scale2 = getattr(operator, "Scale2", None)
+    scale3 = getattr(operator, "Scale3", None)
     matrix = np.eye(4)
-    matrix[:2, 0] = x * scale
-    matrix[:2, 1] = y * (scale if scale2 is None else scale2)
-    matrix[:2, 3] = operator.LocalOrigin.Coordinates[:2]
+    matrix[:3, 0] = x * scale
+    matrix[:3, 1] = y * (scale if scale2 is None else scale2)
+    if operator.is_a("IfcCartesianTransformationOperator3D"):
+        matrix[:3, 2] = z * (scale if scale3 is None else scale3)
+    origin = operator.LocalOrigin.Coordinates
+    matrix[: len(origin), 3] = np.array(origin) * unit_scale
     return matrix
+
+
+def _direction(operator: entity_instance, name: str, default: tuple) -> np.ndarray:
+    direction = getattr(operator, name, None)
+    ratios = default if direction is None else direction.DirectionRatios
+    vector = np.zeros(3)
+    vector[: len(ratios)] = ratios
+    return vector
+
+
+def _unit(vector: np.ndarray) -> np.ndarray:
+    return vector / np.linalg.norm(vector)

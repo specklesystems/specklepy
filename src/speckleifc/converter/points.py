@@ -5,7 +5,7 @@ from __future__ import annotations
 import numpy as np
 from ifcopenshell.entity_instance import entity_instance
 
-from speckleifc.converter.items import ItemReader, PlacedItem, in_metres
+from speckleifc.converter.items import ItemReader, PlacedItem
 from specklepy.objects.geometry import Point, PointCloud
 from specklepy.objects.other import RenderMaterial
 
@@ -38,12 +38,12 @@ def default_point_material() -> RenderMaterial:
 
 
 def point_geometries(
-    product: entity_instance, items: list[PlacedItem], unit_scale: float
+    product: entity_instance, reader: ItemReader
 ) -> list[Point | PointCloud]:
-    """Local-metre Point or PointCloud for each of the ``point_items``."""
+    """Local-metre Point or PointCloud for each point item of ``product``."""
     geometries: list[Point | PointCloud] = []
-    for item, transform in items:
-        points = _placed_points(item, in_metres(transform, unit_scale), unit_scale)
+    for item, transform in _point_items(product, reader):
+        points = _placed_points(item, transform, reader.unit_scale)
         if not points:
             continue
         geometry = (
@@ -56,7 +56,7 @@ def point_geometries(
     return geometries
 
 
-def point_items(product: entity_instance, reader: ItemReader) -> list[PlacedItem]:
+def _point_items(product: entity_instance, reader: ItemReader) -> list[PlacedItem]:
     found: list[PlacedItem] = []
     for shape in product.Representation.Representations or ():
         identifier = (shape.RepresentationIdentifier or "").lower()

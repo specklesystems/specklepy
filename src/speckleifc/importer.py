@@ -15,20 +15,18 @@ import importlib.metadata
 import logging
 import time
 from collections import defaultdict
-from functools import cached_property
 from typing import cast
 
 from ifcopenshell.entity_instance import entity_instance
 from ifcopenshell.geom import file
 from ifcopenshell.ifcopenshell_wrapper import Triangulation, TriangulationElement
-from ifcopenshell.util.unit import calculate_unit_scale
 
 from speckleifc.converter import relation
 from speckleifc.converter.geometry import CurveDrawing, placed_curve, transposed
 from speckleifc.converter.items import (
     ItemReader,
-    in_metres,
-    product_placement_metres,
+    mapped_representation,
+    product_placement,
 )
 from speckleifc.converter.model import emit_georeferencing, emit_source_unit
 from speckleifc.converter.node import (
@@ -39,7 +37,7 @@ from speckleifc.converter.node import (
     SystemManager,
 )
 from speckleifc.converter.object import Placement, convert_object, product_parent_of
-from speckleifc.converter.points import POINT_ITEMS, point_geometries, point_items
+from speckleifc.converter.points import POINT_ITEMS, point_geometries
 from speckleifc.ifc_geometry_processing import (
     all_contexts,
     contexts_for_3d_representations,
@@ -74,6 +72,27 @@ def _producer() -> Producer:
     return Producer(slug="ifc", version=version)
 
 
+def _representation_names(representation: entity_instance) -> set[int]:
+    """The ids IfcOpenShell can name the shape of a representation after: one that is
+    only a mapped item can take the name of its source."""
+    names = {representation.id()}
+    items = representation.Items or ()
+    while len(items) == 1 and items[0].is_a("IfcMappedItem"):
+        mapped = mapped_representation(items[0])
+        if mapped is None or mapped.id() in names:
+            break
+        names.add(mapped.id())
+        items = mapped.Items or ()
+    return names
+
+
+def _reported_id(curve: entity_instance) -> int:
+    """IfcOpenShell reports a surface curve under the id of its 3D curve."""
+    if curve.is_a("IfcSurfaceCurve") and curve.Curve3D is not None:
+        return curve.Curve3D.id()
+    return curve.id()
+
+
 class ImportJob:
     def __init__(
         self,
@@ -99,6 +118,7 @@ class ImportJob:
         self._current_storey_name: str | None = None
         self._current_room: BundleObject | None = None
 
+        self._curves_without_shape: set[int] = set()
         self.geometries_count = 0
         self.curve_geometries_count = 0
         self.geometries_used = 0
@@ -223,14 +243,10 @@ class ImportJob:
         if not found_3d and not self._placements:
             raise SpeckleException("Failed to find any geometry in file")
 
-    @cached_property
-    def _unit_scale(self) -> float:
-        return float(calculate_unit_scale(self.ifc_file))
-
     def _pre_process_points(self) -> None:
         # ENG-12372: IfcOpenShell does not shape IfcCartesianPoint items.
         # Annotations keep their points; their lines and text stay out.
-        reader = ItemReader(*POINT_ITEMS)
+        reader = ItemReader(self.ifc_file, *POINT_ITEMS)
         for product in self.ifc_file.by_type("IfcProduct"):
             if (
                 product.Representation is None
@@ -246,9 +262,8 @@ class ImportJob:
                 )
 
     def _store_points(self, product: entity_instance, reader: ItemReader) -> None:
-        items = point_items(product, reader)
-        if items:
-            geometries = point_geometries(product, items, self._unit_scale)
+        geometries = point_geometries(product, reader)
+        if geometries:
             transform = self._transform_of(product)
             definitions = self._definitions.point_definitions_for(geometries)
             self._store_placement(product.id(), transform, definitions)
@@ -257,7 +272,7 @@ class ImportJob:
         existing = self._placements.get(product.id())
         if existing is not None:
             return existing[0]
-        return product_placement_metres(product, self._unit_scale)
+        return product_placement(product)
 
     def _pre_process_curves(self, with_mesh: set[int], without_mesh: set[int]) -> None:
         # ENG-11487: curves only for products with no solid representation, as a
@@ -290,20 +305,26 @@ class ImportJob:
         if skipped:
             noun = "line" if skipped == 1 else "lines"
             logger.warning("Left out %d %s beyond 100000 km", skipped, noun)
+        if self._curves_without_shape:
+            logger.warning(
+                "Left out %d curves that have no shape", len(self._curves_without_shape)
+            )
 
     def _read_curves(
         self, products: list[entity_instance], context_ids: list[int]
     ) -> None:
         if not products or not context_ids:
             return
-        shown: defaultdict[int, set[int]] = defaultdict(set)
+        shown: defaultdict[tuple[int, int], set[int]] = defaultdict(set)
         iterator = create_curve_iterator(self.ifc_file, products, context_ids)
         if iterator.initialize():
             while True:
                 shape = cast(TriangulationElement, iterator.get())
                 step_id = cast(int, shape.id)
                 geometry = cast(Triangulation, shape.geometry)
-                shown[step_id].update(geometry.edges_item_ids)
+                # A geometry id starts with the id of its representation.
+                representation_id = int(cast(str, geometry.id).split("-")[0])
+                shown[step_id, representation_id].update(geometry.edges_item_ids)
                 self._store_curves(
                     self.ifc_file.by_id(step_id),
                     geometry,
@@ -311,12 +332,10 @@ class ImportJob:
                 )
                 if not iterator.next():
                     break
-        reader = ItemReader("IfcCurve")
+        reader = ItemReader(self.ifc_file, "IfcCurve")
         for product in products:
             try:
-                self._read_refused_curves(
-                    product, reader, shown[product.id()], context_ids
-                )
+                self._read_refused_curves(product, reader, shown, context_ids)
             except Exception:
                 logger.warning(
                     "Left out lines of product #%d", product.id(), exc_info=True
@@ -326,7 +345,7 @@ class ImportJob:
         self,
         product: entity_instance,
         reader: ItemReader,
-        shown: set[int],
+        shown: dict[tuple[int, int], set[int]],
         context_ids: list[int],
     ) -> None:
         """IfcOpenShell leaves out a full IfcCircle, and every line of a set that
@@ -336,15 +355,20 @@ class ImportJob:
             context = representation.ContextOfItems
             if context is None or context.id() not in context_ids:
                 continue
+            already: set[int] = set()
+            for name in _representation_names(representation):
+                already |= shown.get((product.id(), name), set())
             for item, transform in reader.read(representation.Items):
-                if item.id() in shown or item.is_a("IfcLine"):
+                if item.is_a("IfcLine") or _reported_id(item) in already:
                     continue
                 try:
                     shape = create_curve_item_shape(item)
                 except Exception:
-                    logger.info("No shape for curve #%d", item.id())
+                    shape = None
+                if shape is None or not shape.edges:
+                    self._curves_without_shape.add(item.id())
                     continue
-                curve = placed_curve(shape, in_metres(transform, self._unit_scale))
+                curve = placed_curve(shape, transform)
                 self._store_curves(product, curve, self._transform_of(product))
 
     def _store_curves(

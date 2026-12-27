@@ -145,8 +145,13 @@ def curves_to_speckle(
     result = []
     runs = _usable_runs(geometry, ifc_file, placement, oversized)
     for n, (indices, material_id, curve_id) in runs:
+        # Products that share a map can each give its curve another colour.
+        mapped_colour = (mapped_colours or {}).get(curve_id)
+        suffix = "" if mapped_colour is None else f"_{mapped_colour:x}"
         value = [verts[v * 3 + axis] for v in indices for axis in range(3)]
-        polyline = Polyline(value=value, units="m", applicationId=f"{key}_crv{n}")
+        polyline = Polyline(
+            value=value, units="m", applicationId=f"{key}_crv{n}{suffix}"
+        )
         material = _curve_style_material(
             ifc_file, curve_id, mapped_colours or {}
         ) or _material_to_speckle(materials[material_id])

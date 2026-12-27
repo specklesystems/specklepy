@@ -160,7 +160,7 @@ def create_curve_iterator(
 ) -> iterator:
     ifc_settings = _create_iterator_settings()
     ifc_settings.set("dimensionality", ifcopenshell_wrapper.CURVES)
-    ifc_settings.set("weld-vertices", True)
+    _set_curve_quality(ifc_settings)
     if context_ids:
         ifc_settings.set("context-ids", context_ids)
     return iterator(
@@ -196,15 +196,18 @@ def _representation_is_solid(representation: entity_instance) -> bool:
     return rtype in _3D_REPRESENTATION_TYPES
 
 
-def create_curve_item_shape(item: entity_instance) -> Triangulation:
-    """One curve on its own, in metres and without any placement.
-
-    The deflections of a mesh would turn a circle of 1 m into a pentagon.
-    """
-    ifc_settings = _create_iterator_settings()
+def _set_curve_quality(ifc_settings: settings) -> None:
+    """``curves_to_speckle`` joins edges by their vertices, so those must be welded.
+    The deflection of a mesh would turn a circle of 1 m into a pentagon."""
     ifc_settings.set("weld-vertices", True)
     ifc_settings.set("mesher-linear-deflection", 0.01)
     ifc_settings.set("mesher-angular-deflection", 0.1)
+
+
+def create_curve_item_shape(item: entity_instance) -> Triangulation:
+    """One curve on its own, in metres and without any placement."""
+    ifc_settings = _create_iterator_settings()
+    _set_curve_quality(ifc_settings)
     return cast(
         Triangulation,
         ifcopenshell.geom.create_shape(

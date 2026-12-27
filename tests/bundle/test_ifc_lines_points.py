@@ -925,9 +925,12 @@ def _mapped_curve_product(model: _Model, source, rgb: tuple[float, float, float]
     )
 
 
-def test_two_mapped_lines_keep_their_own_colours(model):
-    line = model.polyline((0, 0, 0), (2000, 0, 0))
-    mapped_rep = model.representation("FootPrint", "Curve2D", [line])
+@pytest.mark.parametrize("kind", ["line", "circle"])
+def test_two_mapped_curves_keep_their_own_colours(model, kind):
+    curve = (
+        model.circle() if kind == "circle" else model.polyline((0, 0, 0), (2000, 0, 0))
+    )
+    mapped_rep = model.representation("FootPrint", "Curve2D", [curve])
     origin = model.f.create_entity(
         "IfcAxis2Placement3D", Location=model.point(0.0, 0.0, 0.0)
     )
@@ -1093,14 +1096,21 @@ def test_a_line_arrives_beside_a_point_of_the_same_drawing(model, as_set):
     assert _points(model, product.GlobalId) == [(0.5, 0.0, 0.0)]
 
 
-def test_a_circle_is_round(model):
-    product = model.product(
-        "IfcBuildingElementProxy", [_in_model(model, model.circle(1000.0))]
+@pytest.mark.parametrize("beside_a_line", [True, False])
+def test_a_circle_is_round(model, beside_a_line):
+    circle = model.circle(1000.0)
+    drawing = (
+        _curve_set(model, [circle, model.polyline((0, 0, 0), (0, 0, 1000))])
+        if beside_a_line
+        else _in_model(model, circle)
     )
+    product = model.product("IfcBuildingElementProxy", [drawing])
     model.run()
 
-    (circle,) = _polylines(model, product.GlobalId)
-    corners = np.array(circle.value).reshape(-1, 3)
+    corners = max(
+        (np.array(c.value).reshape(-1, 3) for c in _polylines(model, product.GlobalId)),
+        key=len,
+    )
     assert len(corners) >= 20
     assert np.linalg.norm(corners, axis=1) == pytest.approx(1.0)
 
@@ -1220,3 +1230,125 @@ def test_a_curve_style_with_an_empty_colour_channel_keeps_its_line(model):
     model.run()
 
     assert len(_polylines(model, product.GlobalId)) == 1
+
+
+@pytest.mark.parametrize(
+    "axes",
+    [
+        {"Axis": (0.0, 0.0, 1.0), "RefDirection": (1.0, 0.0, 1.0)},
+        {"Axis": (1.0, 0.0, 0.0)},
+    ],
+)
+def test_a_circle_and_a_point_stand_where_a_line_of_the_same_placement_does(
+    model, axes
+):
+    placement = model.f.create_entity(
+        "IfcAxis2Placement3D",
+        Location=model.point(5000, 0, 0),
+        **{
+            name: model.f.create_entity("IfcDirection", DirectionRatios=ratios)
+            for name, ratios in axes.items()
+        },
+    )
+    products = []
+    for item in (
+        model.polyline((0, 0, 0), (1000, 0, 0)),
+        model.circle(),
+        model.point(0, 0, 0),
+    ):
+        product = model.product("IfcBuildingElementProxy", [_in_model(model, item)])
+        product.ObjectPlacement = model.f.create_entity(
+            "IfcLocalPlacement", RelativePlacement=placement
+        )
+        products.append(product)
+    model.run()
+
+    line, circle, point = (model.instance_transform(p.GlobalId) for p in products)
+    assert circle == pytest.approx(line)
+    assert point == pytest.approx(line)
+
+
+def test_a_map_used_again_beside_a_point_shows_its_line_twice(model):
+    source = _map_of(model, [model.polyline((0, 0, 0), (1000, 0, 0))])
+    first, second = (
+        model.f.create_entity(
+            "IfcMappedItem",
+            MappingSource=source,
+            MappingTarget=_operator(model, 3, (x, 0, 0)),
+        )
+        for x in (0, 5000)
+    )
+    product = model.product(
+        "IfcBuildingElementProxy",
+        [
+            model.representation("Body", "MappedRepresentation", [first]),
+            model.representation("Body", "Curve3D", [second, model.point(0, 0, 0)]),
+        ],
+    )
+    model.run()
+
+    starts = sorted(round(c.value[0], 6) for c in _polylines(model, product.GlobalId))
+    assert starts == [0.0, 5.0]
+
+
+def test_a_broken_map_costs_its_product_no_other_curve(model):
+    broken = model.f.create_entity(
+        "IfcMappedItem", MappingSource=_map_of(model, [model.circle()])
+    )
+    product = model.product(
+        "IfcBuildingElementProxy", [_in_model(model, broken), _circle_in_model(model)]
+    )
+    model.run()
+
+    assert len(_polylines(model, product.GlobalId)) == 1
+
+
+def _circle_in_model(model: _Model):
+    return _in_model(model, model.circle())
+
+
+def test_a_surface_curve_is_drawn_once(model):
+    surface = model.f.create_entity(
+        "IfcPlane",
+        Position=model.f.create_entity(
+            "IfcAxis2Placement3D", Location=model.point(0, 0, 0)
+        ),
+    )
+    flat = model.f.create_entity(
+        "IfcPolyline",
+        Points=[
+            model.f.create_entity("IfcCartesianPoint", Coordinates=c)
+            for c in ((0.0, 0.0), (1000.0, 0.0))
+        ],
+    )
+    curve = model.f.create_entity(
+        "IfcSurfaceCurve",
+        Curve3D=model.polyline((0, 0, 0), (1000, 0, 0)),
+        AssociatedGeometry=[
+            model.f.create_entity(
+                "IfcPcurve", BasisSurface=surface, ReferenceCurve=flat
+            )
+        ],
+        MasterRepresentation="CURVE3D",
+    )
+    product = model.product("IfcBuildingElementProxy", [_in_model(model, curve)])
+    model.run()
+
+    assert len(_polylines(model, product.GlobalId)) == 1
+
+
+def test_a_curve_without_a_shape_is_counted(model, caplog):
+    offset = model.f.create_entity(
+        "IfcOffsetCurve3D",
+        BasisCurve=model.polyline((0, 0, 0), (1000, 0, 0)),
+        Distance=100.0,
+        SelfIntersect=False,
+        RefDirection=model.f.create_entity(
+            "IfcDirection", DirectionRatios=(0.0, 0.0, 1.0)
+        ),
+    )
+    model.product("IfcBuildingElementProxy", [_in_model(model, offset)])
+    with caplog.at_level("WARNING"):
+        model.run()
+
+    assert "Left out 1 curves that have no shape" in caplog.text
