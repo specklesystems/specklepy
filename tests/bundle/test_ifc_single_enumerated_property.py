@@ -2,16 +2,13 @@
 
 from __future__ import annotations
 
-import signal
-
 import duckdb
 import pytest
 
 ifcopenshell = pytest.importorskip("ifcopenshell")
 
 from speckleifc.importer import ImportJob  # noqa: E402
-
-IMPORT_LIMIT_SECONDS = 60
+from tests.bundle.time_limit import time_limit  # noqa: E402
 
 
 class _NoProgress:
@@ -23,16 +20,8 @@ class _NoProgress:
 
 
 def _import_with_limit(job: ImportJob) -> None:
-    def _expired(signum: int, frame: object) -> None:
-        raise TimeoutError("IFC import exceeded the time limit")
-
-    previous = signal.signal(signal.SIGALRM, _expired)
-    signal.alarm(IMPORT_LIMIT_SECONDS)
-    try:
+    with time_limit():
         job.run()
-    finally:
-        signal.alarm(0)
-        signal.signal(signal.SIGALRM, previous)
 
 
 def _axis(f, origin=(0.0, 0.0, 0.0)):

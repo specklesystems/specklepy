@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import signal
 from pathlib import Path
 
 import duckdb
@@ -12,10 +11,10 @@ ifcopenshell = pytest.importorskip("ifcopenshell")
 
 from speckleifc.ifc_geometry_processing import open_ifc  # noqa: E402
 from speckleifc.importer import ImportJob  # noqa: E402
+from tests.bundle.time_limit import time_limit  # noqa: E402
 
 FIXTURE = Path(__file__).parent / "fixtures" / "cube_with_distribution_system.ifc"
 CUBE_GUID = "18CFESN5fCsuplarC$2Ulg"
-IMPORT_LIMIT_SECONDS = 60
 
 
 class _NoProgress:
@@ -27,16 +26,8 @@ class _NoProgress:
 
 
 def _import_with_limit(job: ImportJob) -> None:
-    def _expired(signum: int, frame: object) -> None:
-        raise TimeoutError("IFC import exceeded the time limit")
-
-    previous = signal.signal(signal.SIGALRM, _expired)
-    signal.alarm(IMPORT_LIMIT_SECONDS)
-    try:
+    with time_limit():
         job.run()
-    finally:
-        signal.alarm(0)
-        signal.signal(signal.SIGALRM, previous)
 
 
 def _add_pset(f, product, name: str, properties: list) -> None:

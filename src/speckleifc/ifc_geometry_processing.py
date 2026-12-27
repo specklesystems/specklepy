@@ -6,7 +6,7 @@ import ifcopenshell.geom
 from ifcopenshell import SchemaError, file, ifcopenshell_wrapper, open, sqlite
 from ifcopenshell.entity_instance import entity_instance
 from ifcopenshell.geom import iterator, settings
-from ifcopenshell.ifcopenshell_wrapper import TriangulationElement
+from ifcopenshell.ifcopenshell_wrapper import Triangulation
 
 from specklepy.logging.exceptions import SpeckleException
 
@@ -173,11 +173,7 @@ def create_curve_iterator(
 
 
 def product_has_solid_representation(product: entity_instance) -> bool:
-    """True when a representation is a solid, including a mapped solid source.
-
-    Axis and FootPrint of such a product stay hidden even when the Body fails
-    to convert (ENG-12412).
-    """
+    """True when a representation is a solid, including a mapped solid source."""
     representation = getattr(product, "Representation", None)
     if representation is None:
         return False
@@ -200,49 +196,20 @@ def _representation_is_solid(representation: entity_instance) -> bool:
     return rtype in _3D_REPRESENTATION_TYPES
 
 
-def refused_curve_representations(
-    product: entity_instance, yielded: set[int], context_ids: list[int]
-) -> list[entity_instance]:
-    """The representations of a curve product that the CURVES iterator left out.
+def create_curve_item_shape(item: entity_instance) -> Triangulation:
+    """One curve on its own, in metres and without any placement.
 
-    ``yielded`` holds the ids of the representations it did shape. It refuses a
-    whole representation, without an error, when that holds a full IfcCircle or an
-    untrimmed IfcLine (ENG-12412), and still yields the product's others.
-    """
-    return [
-        representation
-        for representation in product.Representation.Representations or ()
-        if representation.ContextOfItems is not None
-        and representation.ContextOfItems.id() in context_ids
-        and not {representation.id(), *_mapped_representation_ids(representation)}
-        & yielded
-    ]
-
-
-def _mapped_representation_ids(representation: entity_instance) -> set[int]:
-    """What the iterator can name a mapped representation after."""
-    sources = [
-        item.MappingSource
-        for item in representation.Items or ()
-        if item.is_a("IfcMappedItem")
-    ]
-    return {
-        source.MappedRepresentation.id()
-        for source in sources
-        if source is not None and source.MappedRepresentation is not None
-    }
-
-
-def create_curve_shape(
-    product: entity_instance, representation: entity_instance
-) -> TriangulationElement:
-    """Default mesher shape for a representation the CURVES iterator refuses.
-
-    Weld vertices so ``curves_to_speckle`` can join the edges.
+    The deflections of a mesh would turn a circle of 1 m into a pentagon.
     """
     ifc_settings = _create_iterator_settings()
     ifc_settings.set("weld-vertices", True)
+    ifc_settings.set("mesher-linear-deflection", 0.01)
+    ifc_settings.set("mesher-angular-deflection", 0.1)
     return cast(
-        TriangulationElement,
-        ifcopenshell.geom.create_shape(ifc_settings, product, representation),
+        Triangulation,
+        ifcopenshell.geom.create_shape(
+            ifc_settings,
+            item,
+            geometry_library=GEOMETRY_LIBRARY,  # type: ignore
+        ),
     )

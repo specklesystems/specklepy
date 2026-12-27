@@ -277,7 +277,7 @@ def _get_attributes(element: entity_instance) -> dict[str, object]:
 def _numbered_property_sets(
     entries: list[tuple[str | None, Any]],
 ) -> dict[str | None, Any]:
-    """Keep every set. The last set of a name keeps that name, as last-wins did.
+    """Keep every named set. The last set of a name keeps that name, as last-wins did.
     Earlier sets of the same name get `` (2)``, `` (3)``, … on the full original
     name, skipping names already reserved or assigned (ENG-12341).
     """
@@ -441,10 +441,14 @@ def _get_properties(
             values = getattr(prop, "ListValues", None)
             if values:
                 result[name] = _one_or_many(name, prop, values, property_units)
+                if types is not None:
+                    types.pop(name, None)
         elif prop.is_a("IfcPropertyEnumeratedValue"):
             values = getattr(prop, "EnumerationValues", None)
             if values:
                 result[name] = _one_or_many(name, prop, values, property_units)
+                if types is not None:
+                    types.pop(name, None)
 
         # elif prop.is_a("IfcPropertyTableValue"):
         #     properties[name] = #not sure if we want to support these...

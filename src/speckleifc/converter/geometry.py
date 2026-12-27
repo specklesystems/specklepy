@@ -4,11 +4,14 @@ material."""
 
 from __future__ import annotations
 
+import hashlib
 import math
 from collections import defaultdict
 from collections.abc import Sequence
+from dataclasses import dataclass
 from typing import Any, cast
 
+import numpy as np
 from ifcopenshell import file
 from ifcopenshell.entity_instance import entity_instance
 from ifcopenshell.ifcopenshell_wrapper import (
@@ -17,12 +20,40 @@ from ifcopenshell.ifcopenshell_wrapper import (
     style,
 )
 
+from speckleifc.converter.items import mapped_representation
 from specklepy.objects.geometry import Mesh, Polyline
 from specklepy.objects.other import RenderMaterial
 
 # Larger than the earth, so no place on it. Grid eastings that prefix the zone
 # number reach about 60,500,000 m, so the limit sits above that.
 _CURVE_COORD_LIMIT_M = 1e8
+
+
+@dataclass
+class CurveDrawing:
+    """The part of a Triangulation that curves are read from."""
+
+    id: str
+    verts: Sequence[float]
+    edges: Sequence[int]
+    edges_item_ids: Sequence[int]
+    material_ids: Sequence[int]
+    materials: Sequence[style]
+
+
+def placed_curve(geometry: Triangulation, transform: np.ndarray) -> CurveDrawing:
+    """One curve item moved to its place in the product, ``transform`` in metres."""
+    verts = np.array(geometry.verts, dtype=float).reshape(-1, 3)
+    moved = verts @ transform[:3, :3].T + transform[:3, 3]
+    place = hashlib.sha256(transform.tobytes()).hexdigest()[:16]
+    return CurveDrawing(
+        id=f"{geometry.id}-item-{place}",
+        verts=moved.reshape(-1).tolist(),
+        edges=geometry.edges,
+        edges_item_ids=geometry.edges_item_ids,
+        material_ids=geometry.material_ids,
+        materials=geometry.materials,
+    )
 
 
 def geometry_to_speckle(geometry: Triangulation) -> list[tuple[Mesh, RenderMaterial]]:
@@ -95,7 +126,7 @@ def geometry_to_speckle(geometry: Triangulation) -> list[tuple[Mesh, RenderMater
 
 
 def curves_to_speckle(
-    geometry: Triangulation,
+    geometry: Triangulation | CurveDrawing,
     key: str | None = None,
     ifc_file: file | None = None,
     product: entity_instance | None = None,
@@ -113,18 +144,19 @@ def curves_to_speckle(
     key = key or cast(str, geometry.id)
     result = []
     runs = _usable_runs(geometry, ifc_file, placement, oversized)
+    mapped_colours = _mapped_curve_colours(product)
     for n, (indices, material_id, curve_id) in runs:
         value = [verts[v * 3 + axis] for v in indices for axis in range(3)]
         polyline = Polyline(value=value, units="m", applicationId=f"{key}_crv{n}")
         material = _curve_style_material(
-            ifc_file, curve_id, product
+            ifc_file, curve_id, mapped_colours
         ) or _material_to_speckle(materials[material_id])
         result.append((polyline, material))
     return result
 
 
 def curve_ids(
-    geometry: Triangulation,
+    geometry: Triangulation | CurveDrawing,
     ifc_file: file | None = None,
     placement: Sequence[float] | None = None,
 ) -> list[int]:
@@ -134,7 +166,9 @@ def curve_ids(
     ]
 
 
-def _connected_runs(geometry: Triangulation) -> list[tuple[list[int], int, int]]:
+def _connected_runs(
+    geometry: Triangulation | CurveDrawing,
+) -> list[tuple[list[int], int, int]]:
     """``(vertex indices, material id, step id of the curve)`` of each run"""
     edges = cast(Sequence[int], geometry.edges)
     material_ids = cast(Sequence[int], geometry.material_ids)
@@ -153,7 +187,7 @@ def _connected_runs(geometry: Triangulation) -> list[tuple[list[int], int, int]]
 
 
 def _usable_runs(
-    geometry: Triangulation,
+    geometry: Triangulation | CurveDrawing,
     ifc_file: file | None,
     placement: Sequence[float] | None = None,
     oversized: list[int] | None = None,
@@ -225,7 +259,7 @@ def _is_untrimmed_line(ifc_file: file | None, curve_id: int) -> bool:
 def _curve_style_material(
     ifc_file: file | None,
     curve_id: int,
-    product: entity_instance | None = None,
+    mapped_colours: dict[int, int | None],
 ) -> RenderMaterial | None:
     # ENG-12368: the curve iterator ignores IfcCurveStyle and yields DefaultMaterial.
     if ifc_file is None or curve_id <= 0:
@@ -238,7 +272,7 @@ def _curve_style_material(
         return None
     colour = _styled_curve_colour(item)
     if colour is None:
-        colour = _mapped_item_curve_colour(product, item)
+        colour = mapped_colours.get(curve_id)
     if colour is None:
         return None
     return RenderMaterial(
@@ -257,50 +291,45 @@ def _styled_curve_colour(item: entity_instance) -> int | None:
     return None
 
 
-def _mapped_item_curve_colour(
-    product: entity_instance | None, item: entity_instance
-) -> int | None:
-    # Colour lives on this product's IfcMappedItem. Another product that shares
-    # the map can style the same source curve differently.
-    if product is None:
-        return None
+def _mapped_curve_colours(product: entity_instance | None) -> dict[int, int | None]:
+    """Colour of each curve that this product draws through a styled IfcMappedItem.
+
+    Another product that shares the map can style the same curve differently. A
+    curve that this product draws in two colours has None.
+    """
     representation = getattr(product, "Representation", None)
     if representation is None:
-        return None
-    found: list[int] = []
+        return {}
+    colours: dict[int, int | None] = {}
     for shape in representation.Representations or ():
         for mapped in shape.Items or ():
             if not mapped.is_a("IfcMappedItem"):
                 continue
-            if not _mapped_item_holds_curve(mapped, item.id()):
-                continue
             colour = _styled_curve_colour(mapped)
-            if colour is not None:
-                found.append(colour)
-    if not found or len(set(found)) > 1:
-        return None
-    return found[0]
+            if colour is None:
+                continue
+            for item_id in _mapped_item_ids(mapped):
+                known = colours.setdefault(item_id, colour)
+                if known != colour:
+                    colours[item_id] = None
+    return colours
 
 
-def _mapped_item_holds_curve(mapped: entity_instance, curve_id: int) -> bool:
-    source = mapped.MappingSource
-    mapped_rep = getattr(source, "MappedRepresentation", None) if source else None
-    if mapped_rep is None:
-        return False
-    return _representation_holds_item(mapped_rep, curve_id)
-
-
-def _representation_holds_item(representation: entity_instance, item_id: int) -> bool:
-    for nested in representation.Items or ():
-        if nested.id() == item_id:
-            return True
-        if nested.is_a("IfcMappedItem") and _mapped_item_holds_curve(nested, item_id):
-            return True
-        if nested.is_a("IfcGeometricCurveSet") or nested.is_a("IfcGeometricSet"):
-            for element in nested.Elements or ():
-                if element.id() == item_id:
-                    return True
-    return False
+def _mapped_item_ids(mapped: entity_instance) -> set[int]:
+    found: set[int] = set()
+    pending = [mapped]
+    while pending:
+        item = pending.pop()
+        if item.id() in found:
+            continue
+        found.add(item.id())
+        if item.is_a("IfcMappedItem"):
+            representation = mapped_representation(item)
+            if representation is not None:
+                pending.extend(representation.Items or ())
+        elif item.is_a("IfcGeometricSet"):
+            pending.extend(item.Elements or ())
+    return found
 
 
 def _colour_from_styled_item(styled: entity_instance) -> int | None:
@@ -310,8 +339,11 @@ def _colour_from_styled_item(styled: entity_instance) -> int | None:
         if not presentation.is_a("IfcCurveStyle"):
             continue
         colour = presentation.CurveColour
-        if colour is not None and colour.is_a("IfcColourRgb"):
-            return _rgb_to_argb(colour.Red, colour.Green, colour.Blue)
+        if colour is None or not colour.is_a("IfcColourRgb"):
+            continue
+        channels = (colour.Red, colour.Green, colour.Blue)
+        if None not in channels:
+            return _rgb_to_argb(*channels)
     return None
 
 

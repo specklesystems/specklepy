@@ -15,6 +15,7 @@ from ifcopenshell.geom import file
 from ifcopenshell.ifcopenshell_wrapper import Triangulation
 
 from speckleifc.converter.geometry import (
+    CurveDrawing,
     curve_ids,
     curves_to_speckle,
     geometry_to_speckle,
@@ -111,7 +112,7 @@ class DefinitionManager:
 
     def curve_definitions_for(
         self,
-        geometry: Triangulation,
+        geometry: Triangulation | CurveDrawing,
         ifc_file: file,
         product: entity_instance,
         placement: list[float],

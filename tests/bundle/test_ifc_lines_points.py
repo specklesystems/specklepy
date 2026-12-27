@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import signal
 from pathlib import Path
 
 import duckdb
@@ -16,10 +15,10 @@ from speckleifc.importer import ImportJob  # noqa: E402
 from specklepy.bundle.sgeo import decode  # noqa: E402
 from specklepy.bundle.spec import NodeKind, Rel  # noqa: E402
 from specklepy.objects.geometry import Point, PointCloud, Polyline  # noqa: E402
+from tests.bundle.time_limit import time_limit  # noqa: E402
 
 FIXTURE = Path(__file__).parent / "fixtures" / "cube_with_distribution_system.ifc"
 CUBE_GUID = "18CFESN5fCsuplarC$2Ulg"
-IMPORT_TIMEOUT_S = 30
 
 
 class _NoProgress:
@@ -30,23 +29,11 @@ class _NoProgress:
         return False
 
 
-class _Timeout(Exception):
-    pass
-
-
 def _run_import(ifc_file, out: Path, base: str) -> ImportJob:
-    def _alarm(_signum, _frame):
-        raise _Timeout(f"IFC import exceeded {IMPORT_TIMEOUT_S}s")
-
-    previous = signal.signal(signal.SIGALRM, _alarm)
-    signal.alarm(IMPORT_TIMEOUT_S)
-    try:
-        job = ImportJob(ifc_file, str(out), base, _NoProgress())
+    job = ImportJob(ifc_file, str(out), base, _NoProgress())
+    with time_limit():
         job.run()
-        return job
-    finally:
-        signal.alarm(0)
-        signal.signal(signal.SIGALRM, previous)
+    return job
 
 
 class _Model:
@@ -505,7 +492,7 @@ def test_a_meshed_wall_still_hides_axis_and_footprint(model):
     assert kinds == ["mesh"]
 
 
-def test_a_wall_whose_body_fails_still_hides_axis_and_footprint(model):
+def test_a_wall_whose_body_fails_shows_its_axis_and_footprint(model):
     empty_body = model.representation("Body", "SweptSolid", [])
     axis = model.representation(
         "Axis", "Curve2D", [model.polyline((0, 0, 0), (0, 0, 3000))]
@@ -516,7 +503,7 @@ def test_a_wall_whose_body_fails_still_hides_axis_and_footprint(model):
     wall = model.product("IfcWall", [empty_body, axis, foot])
     model.run()
 
-    assert model.displayed(wall.GlobalId) == []
+    assert len(_polylines(model, wall.GlobalId)) == 2
 
 
 def test_a_trimmed_line_still_arrives(model):
@@ -1041,3 +1028,195 @@ def test_a_line_left_out_for_one_product_moves_no_line_of_another(model):
         for c in _polylines(model, near.GlobalId)
     )
     assert lengths == [1.0, 2.0]
+
+
+def _arc(model: _Model):
+    return model.f.create_entity(
+        "IfcTrimmedCurve",
+        BasisCurve=model.circle(),
+        Trim1=[model.f.create_entity("IfcParameterValue", 0.0)],
+        Trim2=[model.f.create_entity("IfcParameterValue", 1.5)],
+        SenseAgreement=True,
+        MasterRepresentation="PARAMETER",
+    )
+
+
+def _indexed(model: _Model):
+    points = model.f.create_entity(
+        "IfcCartesianPointList3D",
+        CoordList=((0.0, 0.0, 0.0), (1000.0, 0.0, 0.0), (1000.0, 1000.0, 0.0)),
+    )
+    return model.f.create_entity("IfcIndexedPolyCurve", Points=points)
+
+
+def _composite(model: _Model):
+    segment = model.f.create_entity(
+        "IfcCompositeCurveSegment",
+        Transition="CONTINUOUS",
+        SameSense=True,
+        ParentCurve=model.polyline((0, 0, 0), (0, 1000, 0)),
+    )
+    return model.f.create_entity(
+        "IfcCompositeCurve", Segments=[segment], SelfIntersect=False
+    )
+
+
+@pytest.mark.parametrize("circle_first", [True, False])
+def test_a_circle_arrives_beside_curves_of_the_same_representation(model, circle_first):
+    curves = [
+        model.polyline((0, 0, 0), (2000, 0, 0)),
+        _arc(model),
+        _indexed(model),
+        _composite(model),
+    ]
+    curves.insert(0 if circle_first else len(curves), model.circle())
+    product = model.product(
+        "IfcBuildingElementProxy", [model.representation("Body", "Curve3D", curves)]
+    )
+    model.run()
+
+    assert len(_polylines(model, product.GlobalId)) == len(curves)
+
+
+@pytest.mark.parametrize("as_set", [True, False])
+def test_a_line_arrives_beside_a_point_of_the_same_drawing(model, as_set):
+    items = [model.polyline((0, 0, 0), (2000, 0, 0)), model.point(500, 0, 0)]
+    drawing = (
+        _curve_set(model, items)
+        if as_set
+        else model.representation("Body", "Curve3D", items)
+    )
+    product = model.product("IfcBuildingElementProxy", [drawing])
+    model.run()
+
+    assert len(_polylines(model, product.GlobalId)) == 1
+    assert _points(model, product.GlobalId) == [(0.5, 0.0, 0.0)]
+
+
+def test_a_circle_is_round(model):
+    product = model.product(
+        "IfcBuildingElementProxy", [_in_model(model, model.circle(1000.0))]
+    )
+    model.run()
+
+    (circle,) = _polylines(model, product.GlobalId)
+    corners = np.array(circle.value).reshape(-1, 3)
+    assert len(corners) >= 20
+    assert np.linalg.norm(corners, axis=1) == pytest.approx(1.0)
+
+
+def _mapped(model: _Model, items: list, target, origin=None):
+    source = _map_of(model, items)
+    if origin is not None:
+        source.MappingOrigin = origin
+    return model.f.create_entity(
+        "IfcMappedItem", MappingSource=source, MappingTarget=target
+    )
+
+
+def _operator(model: _Model, dimension: int, offset: tuple, axis1=None, scale=None):
+    location = model.f.create_entity(
+        "IfcCartesianPoint", Coordinates=tuple(float(v) for v in offset[:dimension])
+    )
+    return model.f.create_entity(
+        f"IfcCartesianTransformationOperator{dimension}D",
+        LocalOrigin=location,
+        Axis1=axis1
+        and model.f.create_entity(
+            "IfcDirection", DirectionRatios=tuple(float(v) for v in axis1[:dimension])
+        ),
+        Scale=scale,
+    )
+
+
+@pytest.mark.parametrize("dimension", [2, 3])
+def test_a_circle_and_a_point_of_a_map_land_where_its_line_does(model, dimension):
+    # IfcOpenShell places the line; the circle and the point are placed here.
+    line = model.polyline((0, 0, 0), (1000, 0, 0))
+    target = _operator(model, dimension, (5000, 2000, 0), (0, 1, 0), 2.0)
+    turned = model.f.create_entity(
+        "IfcAxis2Placement3D",
+        Location=model.point(300, 0, 0),
+        RefDirection=model.f.create_entity(
+            "IfcDirection", DirectionRatios=(0.0, 1.0, 0.0)
+        ),
+    )
+
+    def show(items: list):
+        mapped = _mapped(model, items, target, turned)
+        return model.product(
+            "IfcBuildingElementProxy",
+            [model.representation("Body", "MappedRepresentation", [mapped])],
+        )
+
+    lined = show([line])
+    circled = show([model.circle(1000.0)])
+    pointed = show([model.point(1000, 0, 0)])
+    model.run()
+
+    (drawn,) = _polylines(model, lined.GlobalId)
+    (circle,) = _polylines(model, circled.GlobalId)
+    end = drawn.value[3:6]
+    assert circle.value[:3] == pytest.approx(end, abs=1e-6)
+    assert _points(model, pointed.GlobalId)[0] == pytest.approx(end, abs=1e-6)
+
+
+def test_a_2d_map_inside_a_3d_map_imports(model):
+    line = model.polyline((0, 0, 0), (1000, 0, 0))
+    inner = _mapped(model, [line, model.point(0, 0, 0)], _operator(model, 2, (100, 0)))
+    outer = _mapped(model, [inner], _operator(model, 3, (5000, 0, 0)))
+    product = model.product(
+        "IfcBuildingElementProxy",
+        [model.representation("Body", "MappedRepresentation", [outer])],
+    )
+    model.run()
+
+    (drawn,) = _polylines(model, product.GlobalId)
+    assert drawn.value[:3] == pytest.approx([5.1, 0.0, 0.0])
+    assert _points(model, product.GlobalId)[0] == pytest.approx((5.1, 0.0, 0.0))
+
+
+def test_a_point_that_has_no_readable_place_does_not_stop_the_import(model, caplog):
+    line = model.product(
+        "IfcBuildingElementProxy",
+        [_in_model(model, model.polyline((0, 0, 0), (1000, 0, 0)))],
+    )
+    pointed = model.product(
+        "IfcBuildingElementProxy", [_in_model(model, model.point(0, 0, 0))]
+    )
+    pointed.ObjectPlacement = model.f.create_entity("IfcGridPlacement")
+    with caplog.at_level("WARNING"):
+        model.run()
+
+    assert len(_polylines(model, line.GlobalId)) == 1
+    assert _points(model, pointed.GlobalId) == []
+    assert f"Left out the points of product #{pointed.id()}" in caplog.text
+
+
+def test_a_broken_map_without_points_does_not_stop_the_import(model):
+    broken = model.f.create_entity(
+        "IfcMappedItem",
+        MappingSource=_map_of(model, [model.polyline((0, 0, 0), (1000, 0, 0))]),
+    )
+    model.product(
+        "IfcBuildingElementProxy",
+        [model.representation("Body", "MappedRepresentation", [broken])],
+    )
+    line = model.product(
+        "IfcBuildingElementProxy",
+        [_in_model(model, model.polyline((0, 0, 0), (1000, 0, 0)))],
+    )
+    model.run()
+
+    assert len(_polylines(model, line.GlobalId)) == 1
+
+
+def test_a_curve_style_with_an_empty_colour_channel_keeps_its_line(model):
+    line = model.polyline((0, 0, 0), (1000, 0, 0))
+    _style_curve(model, line, (1.0, 0.0, 0.0))
+    colour = model.f.create_entity("IfcColourRgb", Green=0.0, Blue=0.0)
+    model.f.by_type("IfcCurveStyle")[-1].CurveColour = colour
+    product = model.product("IfcBuildingElementProxy", [_in_model(model, line)])
+    model.run()
+
+    assert len(_polylines(model, product.GlobalId)) == 1

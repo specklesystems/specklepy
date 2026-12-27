@@ -2,10 +2,6 @@
 
 from __future__ import annotations
 
-import signal
-from collections.abc import Iterator
-from contextlib import contextmanager
-
 import duckdb
 import pytest
 
@@ -15,9 +11,9 @@ from speckleifc.importer import ImportJob  # noqa: E402
 from specklepy.bundle import sgeo  # noqa: E402
 from specklepy.bundle.model import parse_transform  # noqa: E402
 from specklepy.bundle.spec import NodeKind, Rel  # noqa: E402
+from tests.bundle.time_limit import time_limit  # noqa: E402
 
 BASE = "shared"
-IMPORT_SECONDS = 30
 GREY_ARGB = -1644826
 CUBE_FACES = 12
 
@@ -28,25 +24,6 @@ class _NoProgress:
 
     def should_report_progress(self) -> bool:
         return False
-
-
-class _ImportTimeout(Exception):
-    pass
-
-
-def _on_alarm(signum: int, frame: object) -> None:
-    raise _ImportTimeout(f"IFC import exceeded {IMPORT_SECONDS}s")
-
-
-@contextmanager
-def _time_limit() -> Iterator[None]:
-    previous = signal.signal(signal.SIGALRM, _on_alarm)
-    signal.alarm(IMPORT_SECONDS)
-    try:
-        yield
-    finally:
-        signal.alarm(0)
-        signal.signal(signal.SIGALRM, previous)
 
 
 def _guid() -> str:
@@ -253,7 +230,7 @@ def _shared_solid_file(*, n: int = 4, mapped: bool = False, styles=None, opening
 
 
 def _import(ifc_file, tmp_path):
-    with _time_limit():
+    with time_limit():
         ImportJob(ifc_file, str(tmp_path), BASE, _NoProgress()).run()
     return duckdb.connect(), f"read_parquet('{tmp_path}/{BASE}"
 

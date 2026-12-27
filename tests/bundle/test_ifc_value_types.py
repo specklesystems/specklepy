@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import signal
 from pathlib import Path
 
 import duckdb
@@ -14,11 +13,11 @@ import ifcopenshell.api as api  # noqa: E402
 
 from speckleifc.ifc_geometry_processing import open_ifc  # noqa: E402
 from speckleifc.importer import ImportJob  # noqa: E402
+from tests.bundle.time_limit import time_limit  # noqa: E402
 
 FIXTURE = Path(__file__).parent / "fixtures" / "cube_with_distribution_system.ifc"
 CUBE_GUID = "18CFESN5fCsuplarC$2Ulg"
 BUILDING_GUID = "1fOYmUWu5FGA6WZZJzE67P"
-IMPORT_LIMIT_SECONDS = 60
 
 
 class _NoProgress:
@@ -30,16 +29,8 @@ class _NoProgress:
 
 
 def _import_with_limit(job: ImportJob) -> None:
-    def _expired(signum: int, frame: object) -> None:
-        raise TimeoutError("IFC import exceeded the time limit")
-
-    previous = signal.signal(signal.SIGALRM, _expired)
-    signal.alarm(IMPORT_LIMIT_SECONDS)
-    try:
+    with time_limit():
         job.run()
-    finally:
-        signal.alarm(0)
-        signal.signal(signal.SIGALRM, previous)
 
 
 def _file():
@@ -291,3 +282,18 @@ def test_sets_of_the_same_name_keep_their_own_types(tmp_path):
     twice = "ifc.valueType.properties.Property Sets.Twice"
     assert rows[f"{twice} (2).Mark"] == "IfcLabel"
     assert rows[f"{twice}.Mark"] == "IfcIdentifier"
+
+
+def test_an_enumerated_value_takes_the_type_of_a_single_value_away(tmp_path):
+    f = _file()
+    enumerated = f.create_entity(
+        "IfcPropertyEnumeratedValue",
+        Name="Mark",
+        EnumerationValues=[f.create_entity("IfcInteger", 5)],
+    )
+    single = _single(f, "Mark", "IfcLabel", "A")
+    _add_pset(f, f.by_guid(CUBE_GUID), "Mixed", [single, enumerated])
+
+    rows = _model_rows(_import(f, tmp_path), "types")
+
+    assert "ifc.valueType.properties.Property Sets.Mixed.Mark" not in rows
