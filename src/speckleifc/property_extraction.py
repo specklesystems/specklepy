@@ -1,3 +1,4 @@
+import logging
 import math
 from typing import Any, Tuple
 
@@ -8,6 +9,8 @@ from ifcopenshell.util.unit import (
     get_measure_unit_type,
     get_project_unit,
 )
+
+logger = logging.getLogger(__name__)
 
 UNIT_MAPPING = {
     "IfcQuantityLength": "LENGTHUNIT",
@@ -20,14 +23,22 @@ UNIT_MAPPING = {
 
 
 class ExportHints:
-    """IFC types and dotted set names, keyed by the eav path flatten writes."""
+    """IFC types and dotted set names, keyed by the eav path flatten writes.
+
+    One type per property path: a later value of another type takes the first one.
+    """
 
     def __init__(self) -> None:
-        self._types: dict[str, set[str]] = {}
+        self._types: dict[str, str] = {}
+        self._mixed: set[str] = set()
         self._set_names: dict[str, str] = {}
 
     def note_single(self, path: str, ifc_type: str) -> None:
-        self._types.setdefault(path, set()).add(ifc_type)
+        first = self._types.get(path)
+        if first is None:
+            self._types[path] = ifc_type
+        elif first != ifc_type:
+            self._mixed.add(path)
 
     def note_set(self, set_path: str, name: object) -> None:
         if isinstance(name, str) and "." in name:
@@ -35,9 +46,12 @@ class ExportHints:
 
     def write_value_types(self, builder: object) -> None:
         add = builder.add_model_property
-        for path, types in self._types.items():
-            if len(types) == 1:
-                add(f"ifc.valueType.{path}", next(iter(types)))
+        for path, ifc_type in self._types.items():
+            add(f"ifc.valueType.{path}", ifc_type)
+        logger.info(
+            "%d properties have a later value of another IFC type",
+            len(self._mixed),
+        )
 
     def write_set_names(self, builder: object) -> None:
         add = builder.add_model_property

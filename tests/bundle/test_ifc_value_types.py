@@ -170,32 +170,82 @@ def test_a_list_or_enumerated_value_gets_no_type_row(tmp_path):
     assert "ifc.valueType.properties.Property Sets.Stock.Finish" not in rows
 
 
-def test_the_same_path_with_two_types_writes_no_row(tmp_path):
+def _mark_values(out: Path, base: str) -> set[str]:
+    rows = duckdb.execute(
+        f"""
+        SELECT e.value_string
+        FROM '{out}/{base}.eav.eav.parquet' e
+        JOIN '{out}/{base}.eav.paths.parquet' p USING (path_index)
+        WHERE p.path = 'properties.Property Sets.Stock.Mark'
+        """
+    ).fetchall()
+    return {value for (value,) in rows}
+
+
+def test_two_types_keep_the_first_type_met(tmp_path):
     f = _file()
     cube = f.by_guid(CUBE_GUID)
     building = f.by_guid(BUILDING_GUID)
     _add_pset(
         f,
+        building,
+        "Stock",
+        [_single(f, "Mark", "IfcLabel", "B-2")],
+    )
+    _add_pset(
+        f,
         cube,
         "Stock",
-        [
-            _single(f, "Mark", "IfcIdentifier", "A-1"),
-            _single(f, "Note", "IfcLabel", "same"),
-        ],
+        [_single(f, "Mark", "IfcIdentifier", "A-1")],
     )
+
+    out = _import(f, tmp_path)
+    rows = _model_rows(out, "types")
+    assert rows["ifc.valueType.properties.Property Sets.Stock.Mark"] == "IfcLabel"
+    assert _mark_values(out, "types") == {"A-1", "B-2"}
+
+
+def test_the_reversed_order_keeps_the_other_first_type(tmp_path):
+    f = _file()
+    cube = f.by_guid(CUBE_GUID)
+    building = f.by_guid(BUILDING_GUID)
     _add_pset(
         f,
         building,
         "Stock",
-        [
-            _single(f, "Mark", "IfcLabel", "B-2"),
-            _single(f, "Note", "IfcLabel", "same"),
-        ],
+        [_single(f, "Mark", "IfcIdentifier", "B-2")],
+    )
+    _add_pset(
+        f,
+        cube,
+        "Stock",
+        [_single(f, "Mark", "IfcLabel", "A-1")],
     )
 
-    rows = _model_rows(_import(f, tmp_path), "types")
-    assert rows["ifc.valueType.properties.Property Sets.Stock.Note"] == "IfcLabel"
-    assert "ifc.valueType.properties.Property Sets.Stock.Mark" not in rows
+    out = _import(f, tmp_path)
+    rows = _model_rows(out, "types")
+    assert rows["ifc.valueType.properties.Property Sets.Stock.Mark"] == "IfcIdentifier"
+    assert _mark_values(out, "types") == {"A-1", "B-2"}
+
+
+def test_a_second_import_keeps_the_same_first_type(tmp_path):
+    def build():
+        f = _file()
+        cube = f.by_guid(CUBE_GUID)
+        building = f.by_guid(BUILDING_GUID)
+        _add_pset(f, building, "Stock", [_single(f, "Mark", "IfcLabel", "B-2")])
+        _add_pset(f, cube, "Stock", [_single(f, "Mark", "IfcIdentifier", "A-1")])
+        return f
+
+    first = tmp_path / "first"
+    second = tmp_path / "second"
+    first.mkdir()
+    second.mkdir()
+    rows_a = _model_rows(_import(build(), first), "types")
+    rows_b = _model_rows(_import(build(), second), "types")
+    path = "ifc.valueType.properties.Property Sets.Stock.Mark"
+    assert rows_a[path] == "IfcLabel"
+    assert rows_b[path] == rows_a[path]
 
 
 def test_a_repeated_set_name_keeps_the_last_set_type(tmp_path):

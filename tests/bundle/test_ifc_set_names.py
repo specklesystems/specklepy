@@ -93,6 +93,12 @@ def test_a_set_name_with_a_dot_is_stored(tmp_path):
     assert "ifc.setName.properties.Property Sets.Stock" not in rows
 
 
+def test_a_plain_file_writes_no_set_name_row(tmp_path):
+    f = open_ifc(str(FIXTURE))
+    _import_with_limit(ImportJob(f, str(tmp_path), "sets", _NoProgress()))
+    assert _set_name_rows(tmp_path, "sets") == {}
+
+
 def test_a_quantity_set_name_with_a_dot_is_stored(tmp_path):
     f = open_ifc(str(FIXTURE))
     cube = f.by_guid(CUBE_GUID)
