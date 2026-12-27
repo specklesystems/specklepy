@@ -127,8 +127,8 @@ class ImportJob:
         self._names: dict[int, set[int]] = {}
         self._curves_without_shape: set[int] = set()
         # Products that share a map ask for the same curves in the same places. The
-        # size keeps a file of many lines from staying in memory.
-        self._placed_curve = lru_cache(maxsize=4096)(self._shape_placed_curve)
+        # size covers a large drawing and keeps long curves from filling the memory.
+        self._placed_curve = lru_cache(maxsize=512)(self._shape_placed_curve)
         self.geometries_count = 0
         self.curve_geometries_count = 0
         self.geometries_used = 0

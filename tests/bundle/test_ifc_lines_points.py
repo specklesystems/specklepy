@@ -12,6 +12,11 @@ import pytest
 ifcopenshell = pytest.importorskip("ifcopenshell")
 api = pytest.importorskip("ifcopenshell.api")
 
+from speckleifc.converter.geometry import (  # noqa: E402
+    CurveDrawing,
+    drawing_reach,
+    keeps_every_line,
+)
 from speckleifc.ifc_geometry_processing import open_ifc  # noqa: E402
 from speckleifc.importer import ImportJob  # noqa: E402
 from specklepy.bundle.sgeo import decode  # noqa: E402
@@ -1010,8 +1015,20 @@ def test_products_that_share_a_drawing_share_its_line(model):
     assert definitions.fetchall() == [(1,)]
 
 
+def _place_at(model: _Model, product, x: float) -> None:
+    product.ObjectPlacement = model.f.create_entity(
+        "IfcLocalPlacement",
+        RelativePlacement=model.f.create_entity(
+            "IfcAxis2Placement3D", Location=model.point(x, 0, 0)
+        ),
+    )
+
+
+@pytest.mark.parametrize("easting", [0.0, 6.05e10])
 @pytest.mark.parametrize("beside", ["nothing", "circle"])
-def test_products_that_share_a_drawing_build_its_lines_once(model, beside, monkeypatch):
+def test_products_that_share_a_drawing_build_its_lines_once(
+    model, beside, easting, monkeypatch
+):
     built = []
 
     def count(**kwargs):
@@ -1024,6 +1041,8 @@ def test_products_that_share_a_drawing_build_its_lines_once(model, beside, monke
         items.append(model.circle())
     source = _map_of(model, items)
     products = [_product_of_map(model, source) for _ in range(5)]
+    for product in products:
+        _place_at(model, product, easting)
     model.run()
 
     assert len(built) == len(items)
@@ -1039,16 +1058,36 @@ def test_a_shared_drawing_loses_a_line_only_where_it_is_too_far(model):
         ],
     )
     near, far, again = (_product_of_map(model, source) for _ in range(3))
-    far.ObjectPlacement = model.f.create_entity(
-        "IfcLocalPlacement",
-        RelativePlacement=model.f.create_entity(
-            "IfcAxis2Placement3D", Location=model.point(5e10, 0, 0)
-        ),
-    )
+    _place_at(model, far, 5e10)
     model.run()
 
     shown = [len(_polylines(model, p.GlobalId)) for p in (near, far, again)]
     assert shown == [2, 1, 2]
+
+
+def test_a_shared_circle_stands_where_each_product_draws_it(model):
+    source = _map_of(model, [model.circle()])
+    products = [_product_of_map(model, source) for _ in range(2)]
+    target = products[1].Representation.Representations[0].Items[0].MappingTarget
+    target.LocalOrigin = model.point(5000, 0, 0)
+    model.run()
+
+    middles = []
+    for product in products:
+        [circle] = _polylines(model, product.GlobalId)
+        xs = circle.value[::3]
+        middles.append((min(xs) + max(xs)) / 2)
+    assert middles[1] - middles[0] == pytest.approx(5.0, abs=0.01)
+
+
+@pytest.mark.parametrize("broken", [float("nan"), float("inf")])
+def test_a_drawing_that_is_not_finite_has_each_line_looked_at(broken):
+    placement = np.eye(4).reshape(-1).tolist()
+    drawing = CurveDrawing("d", [0.0, broken, 0.0], [], [], [], [])
+
+    assert keeps_every_line(1.0, placement)
+    assert not keeps_every_line(drawing_reach(drawing), placement)
+    assert not keeps_every_line(1.0, [*placement[:12], broken, *placement[13:]])
 
 
 def test_a_line_left_out_for_one_product_moves_no_line_of_another(model):

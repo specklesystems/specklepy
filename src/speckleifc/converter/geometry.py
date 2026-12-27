@@ -233,11 +233,11 @@ def keeps_every_line(reach: float, placement: Sequence[float] | None) -> bool:
     only means that each line has to be looked at."""
     if placement is None:
         return reach <= COORD_LIMIT_M
-    # Half the limit, so that rounding cannot make the two answers differ.
+    # A little under the limit, so that rounding cannot make the two answers differ.
     return all(
         reach * sum(abs(placement[axis + column]) for column in (0, 4, 8))
         + abs(placement[12 + axis])
-        <= COORD_LIMIT_M / 2
+        <= COORD_LIMIT_M * 0.999
         for axis in range(3)
     )
 
