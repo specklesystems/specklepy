@@ -294,16 +294,18 @@ def _numbered_property_sets(
         assigned[index] = name
         used.add(name)
 
+    next_suffix: dict[str, int] = {}
     for index, (name, _) in enumerate(named):
         if assigned[index] is not None:
             continue
-        suffix = 2
+        suffix = next_suffix.get(name, 2)
         candidate = f"{name} ({suffix})"
         while candidate in used:
             suffix += 1
             candidate = f"{name} ({suffix})"
         assigned[index] = candidate
         used.add(candidate)
+        next_suffix[name] = suffix + 1
 
     result: dict[str | None, Any] = {
         assigned[index]: named[index][1] for index in range(len(named))

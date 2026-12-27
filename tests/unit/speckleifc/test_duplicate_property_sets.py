@@ -106,6 +106,29 @@ def test_three_occurrence_sets_of_one_name_keep_the_last_and_number_the_earlier_
     assert sets["Cut (3)"] == {"V": "2"}
 
 
+def test_numbers_already_in_use_are_skipped_for_every_duplicate():
+    f = _file()
+    cube = f.by_guid(CUBE_GUID)
+    for name, value in (
+        ("Cut", "1"),
+        ("Cut (3)", "real"),
+        ("Cut", "2"),
+        ("Cut", "3"),
+        ("Cut", "last"),
+    ):
+        _add_pset(f, cube, name, {"A": value})
+
+    sets = extract_properties(cube)["Property Sets"]
+
+    assert {name: props["A"] for name, props in sets.items()} == {
+        "Cut": "last",
+        "Cut (2)": "1",
+        "Cut (3)": "real",
+        "Cut (4)": "2",
+        "Cut (5)": "3",
+    }
+
+
 def test_a_real_numbered_name_is_not_taken_by_a_duplicate():
     f = _file()
     cube = f.by_guid(CUBE_GUID)
