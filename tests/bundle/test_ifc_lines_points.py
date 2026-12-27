@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import duckdb
@@ -1451,3 +1452,43 @@ def test_a_file_without_any_shape_is_refused(tmp_path):
     empty = _Model(tmp_path, fixture=False)
     with pytest.raises(SpeckleException, match="Failed to find any geometry"):
         empty.run()
+
+
+@pytest.mark.parametrize(
+    ("sound", "broken"),
+    [
+        (r"IFCCOLOURRGB\(\$,0.25", "IFCCOLOURRGB($,1.E400"),
+        (r"IFCCOLOURRGB\(\$,0.25", "IFCCOLOURRGB($,'x'"),
+        (r"IFCCOLOURRGB\(\$,0.25", "IFCCOLOURRGB($,IFCREAL(0.25)"),
+        (r"IFCCURVESTYLE\(\$,\$,\$,#\d+", "IFCCURVESTYLE($,$,$,5"),
+        (r"'Drawn','Curve3D'", "'Drawn',5"),
+        (r"'Drawn','Curve3D',\(#\d+\)", "'Drawn','Curve3D',('x')"),
+        (r"'Stray','Sketch'", "'Stray',5"),
+    ],
+)
+def test_a_malformed_value_beside_a_line_does_not_fail_the_import(model, sound, broken):
+    line = model.polyline((0, 0, 0), (1000, 0, 0))
+    _style_curve(model, line, (0.25, 0.5, 0.75))
+    model.product(
+        "IfcBuildingElementProxy",
+        [
+            model.representation("Drawn", "Curve3D", [line]),
+            _in_model(model, model.polyline((0, 0, 0), (0, 1000, 0))),
+            _circle_in_model(model),
+        ],
+    )
+    model.f.create_entity(
+        "IfcGeometricRepresentationContext",
+        ContextIdentifier="Stray",
+        ContextType="Sketch",
+        CoordinateSpaceDimension=3,
+        WorldCoordinateSystem=model.f.create_entity(
+            "IfcAxis2Placement3D", Location=model.point(0, 0, 0)
+        ),
+    )
+    text, count = re.subn(sound, lambda _: broken, model.f.to_string())
+    assert count == 1
+    model.f = ifcopenshell.file.from_string(text)
+    model.run()
+
+    assert model.displayed(CUBE_GUID)

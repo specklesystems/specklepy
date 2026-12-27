@@ -5,6 +5,7 @@ material."""
 from __future__ import annotations
 
 import hashlib
+import logging
 import math
 from collections import defaultdict
 from collections.abc import Sequence
@@ -27,6 +28,7 @@ from specklepy.objects.other import RenderMaterial
 # Larger than the earth, so no place on it. Grid eastings that prefix the zone
 # number reach about 60,500,000 m, so the limit sits above that.
 COORD_LIMIT_M = 1e8
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -289,7 +291,12 @@ def _curve_style_material(
 
 def _styled_curve_colour(item: entity_instance) -> int | None:
     for styled in getattr(item, "StyledByItem", None) or ():
-        colour = _colour_from_styled_item(styled)
+        try:
+            colour = _colour_from_styled_item(styled)
+        except Exception:
+            # A line without its colour is better than an import that fails.
+            logger.warning("No colour in styled item #%d", styled.id())
+            continue
         if colour is not None:
             return colour
     return None
@@ -302,21 +309,28 @@ def mapped_curve_colours(product: entity_instance | None) -> dict[int, int | Non
     curve that this product draws in two colours has None.
     """
     representation = getattr(product, "Representation", None)
-    if representation is None:
+    if product is None or representation is None:
         return {}
     colours: dict[int, int | None] = {}
     for shape in representation.Representations or ():
-        for mapped in shape.Items or ():
-            if not mapped.is_a("IfcMappedItem"):
-                continue
-            colour = _styled_curve_colour(mapped)
-            if colour is None:
-                continue
-            for item_id in _mapped_item_ids(mapped):
-                known = colours.setdefault(item_id, colour)
-                if known != colour:
-                    colours[item_id] = None
+        try:
+            _add_mapped_colours(shape, colours)
+        except Exception:
+            logger.warning("Unreadable colours in product #%d", product.id())
     return colours
+
+
+def _add_mapped_colours(shape: entity_instance, colours: dict[int, int | None]) -> None:
+    for mapped in shape.Items or ():
+        if not mapped.is_a("IfcMappedItem"):
+            continue
+        colour = _styled_curve_colour(mapped)
+        if colour is None:
+            continue
+        for item_id in _mapped_item_ids(mapped):
+            known = colours.setdefault(item_id, colour)
+            if known != colour:
+                colours[item_id] = None
 
 
 def _mapped_item_ids(mapped: entity_instance) -> set[int]:

@@ -7,6 +7,7 @@ from ifcopenshell.entity_instance import entity_instance
 
 from speckleifc.converter.geometry import COORD_LIMIT_M
 from speckleifc.converter.items import ItemReader, PlacedItem
+from speckleifc.ifc_geometry_processing import lowered
 from specklepy.objects.geometry import Point, PointCloud
 from specklepy.objects.other import RenderMaterial
 
@@ -87,7 +88,7 @@ def _point_items(
 ) -> list[PlacedItem]:
     found: list[PlacedItem] = []
     for shape in product.Representation.Representations or ():
-        identifier = (shape.RepresentationIdentifier or "").lower()
+        identifier = lowered(shape.RepresentationIdentifier)
         if identifier in _SKIP_POINT_IDENTIFIERS:
             continue
         if has_mesh and identifier in _HIDDEN_BESIDE_MESH:

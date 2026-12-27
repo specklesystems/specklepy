@@ -99,11 +99,16 @@ def all_contexts(ifc_file: file) -> list[int]:
     ]
 
 
+def lowered(label: object) -> str:
+    """A malformed file can hold a number where IFC has a label."""
+    return label.lower() if isinstance(label, str) else ""
+
+
 def model_contexts(ifc_file: file) -> list[int]:
     """Ids of the Model-family contexts and their sub-contexts."""
     ids: set[int] = set()
     for context in ifc_file.by_type("IfcGeometricRepresentationContext", False):
-        context_type = (context.ContextType or "").lower()
+        context_type = lowered(context.ContextType)
         if context_type in _DEFAULT_CONTEXT_TYPES:
             ids.add(context.id())
             for sub in context.HasSubContexts or ():
@@ -126,7 +131,7 @@ def contexts_for_3d_representations(ifc_file: file) -> list[int]:
     """
     ids = set(model_contexts(ifc_file))
     for rep in ifc_file.by_type("IfcShapeRepresentation"):
-        is_3d = (rep.RepresentationType or "").lower() in _3D_REPRESENTATION_TYPES
+        is_3d = lowered(rep.RepresentationType) in _3D_REPRESENTATION_TYPES
         if is_3d and rep.ContextOfItems is not None:
             ids.add(rep.ContextOfItems.id())
     return sorted(ids)
@@ -183,7 +188,7 @@ def product_has_solid_representation(product: entity_instance) -> bool:
 
 
 def _representation_is_solid(representation: entity_instance) -> bool:
-    rtype = (representation.RepresentationType or "").lower()
+    rtype = lowered(representation.RepresentationType)
     if rtype == "mappedrepresentation":
         for item in representation.Items or ():
             if not item.is_a("IfcMappedItem"):
