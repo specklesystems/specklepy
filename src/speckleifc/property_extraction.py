@@ -48,10 +48,11 @@ class ExportHints:
         add = builder.add_model_property
         for path, ifc_type in self._types.items():
             add(f"ifc.valueType.{path}", ifc_type)
-        logger.info(
-            "%d properties have a later value of another IFC type",
-            len(self._mixed),
-        )
+        if self._mixed:
+            logger.info(
+                "%d properties have a later value of another IFC type",
+                len(self._mixed),
+            )
 
     def write_set_names(self, builder: object) -> None:
         add = builder.add_model_property
@@ -283,7 +284,6 @@ def _numbered_property_sets(
     unnamed = [props for name, props in entries if name is None]
     named = [(name, props) for name, props in entries if name is not None]
 
-    reserved = {name for name, _ in named}
     last_index: dict[str, int] = {}
     for index, (name, _) in enumerate(named):
         last_index[name] = index
@@ -299,7 +299,7 @@ def _numbered_property_sets(
             continue
         suffix = 2
         candidate = f"{name} ({suffix})"
-        while candidate in reserved or candidate in used:
+        while candidate in used:
             suffix += 1
             candidate = f"{name} ({suffix})"
         assigned[index] = candidate

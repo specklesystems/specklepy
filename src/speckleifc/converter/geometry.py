@@ -112,9 +112,8 @@ def curves_to_speckle(
 
     key = key or cast(str, geometry.id)
     result = []
-    for n, (indices, material_id, curve_id) in enumerate(
-        _usable_runs(geometry, ifc_file, placement, oversized)
-    ):
+    runs = _usable_runs(geometry, ifc_file, placement, oversized)
+    for n, (indices, material_id, curve_id) in runs:
         value = [verts[v * 3 + axis] for v in indices for axis in range(3)]
         polyline = Polyline(value=value, units="m", applicationId=f"{key}_crv{n}")
         material = _curve_style_material(
@@ -130,7 +129,9 @@ def curve_ids(
     placement: Sequence[float] | None = None,
 ) -> list[int]:
     """The step id of the curve behind each polyline of ``curves_to_speckle``."""
-    return [curve_id for _, _, curve_id in _usable_runs(geometry, ifc_file, placement)]
+    return [
+        curve_id for _, (_, _, curve_id) in _usable_runs(geometry, ifc_file, placement)
+    ]
 
 
 def _connected_runs(geometry: Triangulation) -> list[tuple[list[int], int, int]]:
@@ -156,10 +157,13 @@ def _usable_runs(
     ifc_file: file | None,
     placement: Sequence[float] | None = None,
     oversized: list[int] | None = None,
-) -> list[tuple[list[int], int, int]]:
+) -> list[tuple[int, tuple[list[int], int, int]]]:
+    """The runs to show, numbered before any is left out: products that share a
+    drawing share its lines by that number, and one of them can lose a line that
+    another keeps."""
     verts = cast(Sequence[float], geometry.verts)
     kept = []
-    for run in _connected_runs(geometry):
+    for n, run in enumerate(_connected_runs(geometry)):
         if _is_untrimmed_line(ifc_file, run[2]):
             continue
         reason = _run_drop_reason(verts, run[0], placement)
@@ -167,7 +171,7 @@ def _usable_runs(
             oversized[0] += 1
         if reason is not None:
             continue
-        kept.append(run)
+        kept.append((n, run))
     return kept
 
 
@@ -238,7 +242,7 @@ def _curve_style_material(
     if colour is None:
         return None
     return RenderMaterial(
-        applicationId=f"ifc-curve-style-{curve_id}-{colour}",
+        applicationId=f"ifc-curve-style-{colour}",
         name=None,
         diffuse=colour,
         opacity=1.0,

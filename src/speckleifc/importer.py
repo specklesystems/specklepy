@@ -300,6 +300,11 @@ class ImportJob:
                 try:
                     shape = create_curve_shape(product, representation)
                 except Exception:
+                    logger.info(
+                        "No lines from representation #%d of product #%d",
+                        representation.id(),
+                        product.id(),
+                    )
                     continue
                 if cast(Triangulation, shape.geometry).faces:
                     continue  # a surface, whose edges are not a drawing
@@ -312,7 +317,6 @@ class ImportJob:
         try:
             definitions = self._definitions.curve_definitions_for(
                 cast(Triangulation, shape.geometry),
-                product if product.is_a("IfcGrid") else None,
                 self.ifc_file,
                 product,
                 list(shape.transformation.matrix),

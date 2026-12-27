@@ -112,18 +112,16 @@ class DefinitionManager:
     def curve_definitions_for(
         self,
         geometry: Triangulation,
-        grid: entity_instance | None = None,
-        ifc_file: file | None = None,
-        product: entity_instance | None = None,
-        placement: list[float] | None = None,
+        ifc_file: file,
+        product: entity_instance,
+        placement: list[float],
     ) -> list[BundleDefinition]:
         key = cast(str, geometry.id)
-        if grid is not None:
+        is_grid = product.is_a("IfcGrid")
+        if is_grid:
             # two grids can share a drawing, and each has its own names for the lines
-            key = f"{key}_{grid.id()}"
-        cache_key = f"crv:{key}"
-        if product is not None:
-            cache_key = f"{cache_key}:{product.id()}"
+            key = f"{key}_{product.id()}"
+        cache_key = f"crv:{key}:{product.id()}"
         cached = self._definitions_by_geometry.get(cache_key)
         if cached is not None:
             return cached
@@ -134,12 +132,12 @@ class DefinitionManager:
         )
         self.oversized_curves_skipped += oversized[0]
         labels: dict[str, str] = {}
-        if grid is not None:
+        if is_grid:
             keys = [cast(str, line.applicationId) for line, _ in curves]
             lines = dict(
                 zip(keys, curve_ids(geometry, ifc_file, placement), strict=True)
             )
-            labels = label_grid_lines(grid, lines)
+            labels = label_grid_lines(product, lines)
         definitions = self._add_definitions(curves, labels)
         self._definitions_by_geometry[cache_key] = definitions
         return definitions

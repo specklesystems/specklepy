@@ -971,3 +971,73 @@ def test_an_annotation_line_is_still_left_out(model):
     model.run()
 
     assert model.displayed(annotation.GlobalId) == []
+
+
+def _map_of(model: _Model, items: list):
+    return model.f.create_entity(
+        "IfcRepresentationMap",
+        MappingOrigin=model.f.create_entity(
+            "IfcAxis2Placement3D", Location=model.point(0, 0, 0)
+        ),
+        MappedRepresentation=model.representation("Body", "Curve3D", items),
+    )
+
+
+def _product_of_map(model: _Model, source):
+    mapped = model.f.create_entity(
+        "IfcMappedItem",
+        MappingSource=source,
+        MappingTarget=model.f.create_entity(
+            "IfcCartesianTransformationOperator3D", LocalOrigin=model.point(0, 0, 0)
+        ),
+    )
+    return model.product(
+        "IfcBuildingElementProxy",
+        [model.representation("Body", "MappedRepresentation", [mapped])],
+    )
+
+
+def test_products_that_share_a_drawing_share_its_line(model):
+    source = _map_of(model, [model.polyline((0, 0, 0), (1000, 0, 0))])
+    products = [_product_of_map(model, source) for _ in range(3)]
+    model.run()
+
+    assert [len(_polylines(model, p.GlobalId)) for p in products] == [1, 1, 1]
+    guids = ", ".join(f"'{p.GlobalId}'" for p in products)
+    definitions = duckdb.sql(
+        f"""
+        SELECT count(DISTINCT n.def_ref)
+        FROM {model._table("eav.objects")} o
+        JOIN {model._table("envelope.relations")} i
+          ON i.src = o.object_index AND i.rel = {int(Rel.DISPLAY_INSTANCE)}
+        JOIN {model._table("envelope.nodes")} n ON n.id = i.dst
+        WHERE o.application_id IN ({guids})
+        """
+    )
+    assert definitions.fetchall() == [(1,)]
+
+
+def test_a_line_left_out_for_one_product_moves_no_line_of_another(model):
+    source = _map_of(
+        model,
+        [
+            model.polyline((9.9e10, 0, 0), (9.9e10, 1000, 0)),
+            model.polyline((0, 0, 0), (2000, 0, 0)),
+        ],
+    )
+    far = _product_of_map(model, source)
+    far.ObjectPlacement = model.f.create_entity(
+        "IfcLocalPlacement",
+        RelativePlacement=model.f.create_entity(
+            "IfcAxis2Placement3D", Location=model.point(5e9, 0, 0)
+        ),
+    )
+    near = _product_of_map(model, source)
+    model.run()
+
+    assert len(_polylines(model, far.GlobalId)) == 1
+    lengths = sorted(
+        round(max(abs(c.value[3] - c.value[0]), abs(c.value[4] - c.value[1])), 3)
+        for c in _polylines(model, near.GlobalId)
+    )
+    assert lengths == [1.0, 2.0]
