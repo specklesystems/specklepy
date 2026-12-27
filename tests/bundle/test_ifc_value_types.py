@@ -278,3 +278,16 @@ def test_a_property_name_with_a_dot_uses_the_full_eav_path(tmp_path):
     rows = _model_rows(out, "types")
     assert "properties.Property Sets.Stock.Foo.Bar" in _eav_paths(out, "types")
     assert rows["ifc.valueType.properties.Property Sets.Stock.Foo.Bar"] == "IfcLabel"
+
+
+def test_sets_of_the_same_name_keep_their_own_types(tmp_path):
+    f = _file()
+    cube = f.by_guid(CUBE_GUID)
+    _add_pset(f, cube, "Twice", [_single(f, "Mark", "IfcLabel", "A")])
+    _add_pset(f, cube, "Twice", [_single(f, "Mark", "IfcIdentifier", "B")])
+
+    rows = _model_rows(_import(f, tmp_path), "types")
+
+    twice = "ifc.valueType.properties.Property Sets.Twice"
+    assert rows[f"{twice} (2).Mark"] == "IfcLabel"
+    assert rows[f"{twice}.Mark"] == "IfcIdentifier"
