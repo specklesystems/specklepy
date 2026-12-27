@@ -142,22 +142,26 @@ def product_placement(product: entity_instance) -> list[float]:
     placement = product.ObjectPlacement
     if placement is None:
         return np.eye(4).reshape(-1).tolist()
-    if placement_loops(product):
+    if placement_loops(product, {}):
         raise ValueError(f"Placement #{placement.id()} is relative to itself")
     return _placement_matrix(placement).reshape(-1).tolist()
 
 
-def placement_loops(product: entity_instance) -> bool:
+def placement_loops(product: entity_instance, known: dict[int, bool]) -> bool:
     """IfcOpenShell follows a loop until the process crashes, which no ``except`` can
-    catch."""
-    seen: set[int] = set()
+    catch. ``known`` keeps a long chain from being walked again for each product."""
+    chain: set[int] = set()
     parent = product.ObjectPlacement
+    loops = False
     while isinstance(parent, entity_instance):
-        if parent.id() in seen:
-            return True
-        seen.add(parent.id())
+        step_id = parent.id()
+        if step_id in chain or step_id in known:
+            loops = known.get(step_id, True)
+            break
+        chain.add(step_id)
         parent = getattr(parent, "PlacementRelTo", None)
-    return False
+    known.update(dict.fromkeys(chain, loops))
+    return loops
 
 
 def _refuse_loop(value: object, above: tuple[int, ...] = ()) -> None:

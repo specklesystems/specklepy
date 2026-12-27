@@ -149,10 +149,11 @@ def create_geometry_iterator(
     exclude: list[str] | list[entity_instance] = ["IfcOpeningElement"]
     # ENG-12391: the iterator waits forever on a product without a text GlobalId, and
     # crashes on one placed relative to itself. It takes classes or instances, not both.
+    known: dict[int, bool] = {}
     unreadable = [
         product
         for product in ifc_file.by_type("IfcProduct")
-        if not isinstance(product.GlobalId, str) or placement_loops(product)
+        if not isinstance(product.GlobalId, str) or placement_loops(product, known)
     ]
     if unreadable:
         exclude = [*ifc_file.by_type("IfcOpeningElement"), *unreadable]

@@ -306,7 +306,10 @@ class ImportJob:
             and not product.is_a("IfcFeatureElement")
             and not product.is_a("IfcAnnotation")
         ]
-        looped = {product.id() for product in products if placement_loops(product)}
+        known: dict[int, bool] = {}
+        looped = {
+            product.id() for product in products if placement_loops(product, known)
+        }
         if looped:
             logger.warning(
                 "Left out lines of %d products placed relative to themselves",
