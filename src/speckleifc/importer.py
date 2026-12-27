@@ -14,14 +14,23 @@ from __future__ import annotations
 import importlib.metadata
 import logging
 import time
+from collections import defaultdict
+from functools import lru_cache
 from typing import cast
 
+import numpy as np
 from ifcopenshell.entity_instance import entity_instance
 from ifcopenshell.geom import file
 from ifcopenshell.ifcopenshell_wrapper import Triangulation, TriangulationElement
 
 from speckleifc.converter import relation
-from speckleifc.converter.geometry import transposed
+from speckleifc.converter.geometry import CurveDrawing, placed_curve, transposed
+from speckleifc.converter.items import (
+    ItemReader,
+    mapped_representation,
+    placement_loops,
+    product_placement,
+)
 from speckleifc.converter.model import emit_georeferencing, emit_source_unit
 from speckleifc.converter.node import (
     DefinitionManager,
@@ -31,13 +40,19 @@ from speckleifc.converter.node import (
     SystemManager,
 )
 from speckleifc.converter.object import Placement, convert_object, product_parent_of
+from speckleifc.converter.points import POINT_ITEMS, point_geometries, within_limit
 from speckleifc.ifc_geometry_processing import (
+    all_contexts,
     contexts_for_3d_representations,
+    create_curve_item_shape,
     create_curve_iterator,
     create_geometry_iterator,
+    model_contexts,
+    product_has_solid_representation,
 )
 from speckleifc.ifc_openshell_helpers import cut_decomposition_loops, get_children
 from speckleifc.progress import ProgressReporter
+from speckleifc.property_extraction import ExportHints
 from specklepy.bundle.builder import (
     BundleBuilder,
     BundleContainer,
@@ -60,6 +75,30 @@ def _producer() -> Producer:
     return Producer(slug="ifc", version=version)
 
 
+def _representation_names(
+    representation: entity_instance, known: dict[int, set[int]]
+) -> set[int]:
+    """The ids IfcOpenShell can name the shape of a representation after: one that is
+    only a mapped item can take the name of its source. ``known`` keeps a shared map
+    from being read again for each product."""
+    key = representation.id()
+    if key not in known:
+        known[key] = {key}
+        items = representation.Items or ()
+        if len(items) == 1 and items[0].is_a("IfcMappedItem"):
+            mapped = mapped_representation(items[0])
+            if mapped is not None:
+                known[key] = {key} | _representation_names(mapped, known)
+    return known[key]
+
+
+def _reported_id(curve: entity_instance) -> int:
+    """IfcOpenShell reports a surface curve under the id of its 3D curve."""
+    if curve.is_a("IfcSurfaceCurve") and curve.Curve3D is not None:
+        return curve.Curve3D.id()
+    return curve.id()
+
+
 class ImportJob:
     def __init__(
         self,
@@ -77,6 +116,7 @@ class ImportJob:
         self._levels = LevelManager(self.builder)
         self._systems = SystemManager(self.builder)
         self._groups = GroupManager(self.builder)
+        self._hints = ExportHints()
 
         self._placements: dict[int, Placement] = {}
         """step id → placement, filled by the geometry pre-pass"""
@@ -84,6 +124,11 @@ class ImportJob:
         self._current_storey_name: str | None = None
         self._current_room: BundleObject | None = None
 
+        self._names: dict[int, set[int]] = {}
+        self._curves_without_shape: set[int] = set()
+        # Products that share a map ask for the same curves in the same places. The
+        # size covers a large drawing and keeps long curves from filling the memory.
+        self._placed_curve = lru_cache(maxsize=512)(self._shape_placed_curve)
         self.geometries_count = 0
         self.curve_geometries_count = 0
         self.geometries_used = 0
@@ -142,6 +187,8 @@ class ImportJob:
         relation.emit_space_boundaries(self.ifc_file, self.builder)
         emit_source_unit(self.ifc_file, self.builder)
         emit_georeferencing(self.ifc_file, self.builder)
+        self._hints.write_value_types(self.builder)
+        self._hints.write_set_names(self.builder)
 
         keys = [SceneViewKey.rel(Rel.ON_LEVEL)] if self._levels.has_levels else []
         self.builder.scene_view(
@@ -153,7 +200,8 @@ class ImportJob:
     def _pre_process_geometry(self) -> None:
         context_ids: list[int] | None = None
         iterator = create_geometry_iterator(self.ifc_file)
-        if not iterator.initialize():
+        found_3d = iterator.initialize()
+        if not found_3d:
             # The default context-first selection came up empty. Before declaring the
             # file empty, retry with the contexts the 3D representations actually
             # reference (ENG-9524: exporters that put Body representations in a Plan
@@ -166,78 +214,232 @@ class ImportJob:
                     context_ids,
                 )
                 iterator = create_geometry_iterator(self.ifc_file, context_ids)
-            if not context_ids or not iterator.initialize():
-                raise SpeckleException("Failed to find any geometry in file")
+                found_3d = iterator.initialize()
 
         self.progress.report("Converting geometries", None)
 
-        with_body: set[int] = set()
-        while True:
-            shape = cast(TriangulationElement, iterator.get())
-            self.geometries_count += 1
-            step_id = cast(int, shape.id)
-            with_body.add(step_id)
+        with_mesh: set[int] = set()
+        without_mesh: set[int] = set()
+        if found_3d:
+            while True:
+                shape = cast(TriangulationElement, iterator.get())
+                self.geometries_count += 1
+                step_id = cast(int, shape.id)
+                try:
+                    definitions = self._definitions.definitions_for(
+                        cast(Triangulation, shape.geometry)
+                    )
+                    if definitions:
+                        with_mesh.add(step_id)
+                        matrix = shape.transformation.matrix
+                        self._placements[step_id] = (transposed(matrix), definitions)
+                    else:
+                        without_mesh.add(step_id)
+                except Exception as ex:
+                    raise SpeckleException(
+                        f"Failed to convert geometry with id: {step_id}"
+                    ) from ex
+
+                if self.progress.should_report_progress():
+                    self.progress.report(
+                        f"Converted {self.geometries_count:,} geometries", None
+                    )
+                if not iterator.next():
+                    break
+
+        # ENG-12367: a file of lines has no 3D iterator yield.
+        self._pre_process_curves(with_mesh, without_mesh)
+        self._pre_process_points(with_mesh)
+        if not found_3d and not self._placements:
+            raise SpeckleException("Failed to find any geometry in file")
+
+    def _pre_process_points(self, with_mesh: set[int]) -> None:
+        # ENG-12372: IfcOpenShell does not shape IfcCartesianPoint items.
+        # Annotations keep their points; their lines and text stay out.
+        reader = ItemReader(self.ifc_file, *POINT_ITEMS)
+        left_out = 0
+        for product in self.ifc_file.by_type("IfcProduct"):
+            if (
+                product.Representation is None
+                or product.GlobalId is None
+                or product.is_a("IfcFeatureElement")
+            ):
+                continue
             try:
-                definitions = self._definitions.definitions_for(
-                    cast(Triangulation, shape.geometry)
+                left_out += self._store_points(
+                    product, reader, product.id() in with_mesh
                 )
-                if definitions:
-                    matrix = shape.transformation.matrix
-                    self._placements[step_id] = (transposed(matrix), definitions)
-            except Exception as ex:
-                raise SpeckleException(
-                    f"Failed to convert geometry with id: {step_id}"
-                ) from ex
-
-            if self.progress.should_report_progress():
-                self.progress.report(
-                    f"Converted {self.geometries_count:,} geometries", None
+            except Exception:
+                logger.warning(
+                    "Left out the points of product #%d", product.id(), exc_info=True
                 )
-            if not iterator.next():
-                break
 
-        self._pre_process_curves(with_body, context_ids)
+        if left_out:
+            logger.warning("Left out %d points beyond 100000 km", left_out)
 
-    def _pre_process_curves(
-        self, with_body: set[int], context_ids: list[int] | None
-    ) -> None:
-        # ENG-11487: curves only for products with no 3D representation, as a product
-        # with a body would also yield its Axis/FootPrint here. Annotations are
-        # drafting content rather than model geometry.
+    def _store_points(
+        self, product: entity_instance, reader: ItemReader, has_mesh: bool
+    ) -> int:
+        """Returns how many points are too far away to store."""
+        geometries = point_geometries(product, reader, has_mesh)
+        if not geometries:
+            return 0
+        transform = self._transform_of(product)
+        geometries, left_out = within_limit(geometries, transform)
+        if geometries:
+            definitions = self._definitions.point_definitions_for(geometries)
+            self._store_placement(product.id(), transform, definitions)
+        return left_out
+
+    def _transform_of(self, product: entity_instance) -> list[float]:
+        existing = self._placements.get(product.id())
+        if existing is not None:
+            return existing[0]
+        return product_placement(product)
+
+    def _pre_process_curves(self, with_mesh: set[int], without_mesh: set[int]) -> None:
+        # ENG-11487: curves only for products with no solid representation, as a
+        # product with a Body would also yield its Axis/FootPrint here. A faceless
+        # 3D yield is not a Body: a drawing that holds a circle is yielded that way
+        # (ENG-12412). Annotations are drafting content rather than model geometry.
         products = [
             product
             for product in self.ifc_file.by_type("IfcProduct")
             if product.Representation is not None
-            and product.GlobalId is not None
-            and product.id() not in with_body
+            and isinstance(product.GlobalId, str)
+            and product.id() not in with_mesh
+            and not (
+                product.id() in without_mesh
+                and product_has_solid_representation(product)
+            )
             and not product.is_a("IfcFeatureElement")
             and not product.is_a("IfcAnnotation")
         ]
+        known: dict[int, bool] = {}
+        looped = {
+            product.id() for product in products if placement_loops(product, known)
+        }
+        if looped:
+            logger.warning(
+                "Left out lines of %d products placed relative to themselves",
+                len(looped),
+            )
+            products = [product for product in products if product.id() not in looped]
         if not products:
             return
-        iterator = create_curve_iterator(self.ifc_file, products, context_ids)
-        if not iterator.initialize():
-            return
+        # ENG-12523: left to itself, IfcOpenShell reads only the Plan contexts for
+        # curves once one of them holds a drawing, and all other lines are lost.
+        self._read_curves(products, model_contexts(self.ifc_file))
+        self._read_curves(
+            [product for product in products if product.id() not in self._placements],
+            all_contexts(self.ifc_file),
+        )
+        skipped = self._definitions.oversized_curves_skipped
+        if skipped:
+            noun = "line" if skipped == 1 else "lines"
+            logger.warning("Left out %d %s beyond 100000 km", skipped, noun)
+        if self._curves_without_shape:
+            logger.warning(
+                "Left out %d curves that have no shape", len(self._curves_without_shape)
+            )
 
-        while True:
-            shape = cast(TriangulationElement, iterator.get())
-            self.curve_geometries_count += 1
-            step_id = cast(int, shape.id)
-            product = self.ifc_file.by_id(step_id)
-            try:
-                definitions = self._definitions.curve_definitions_for(
-                    cast(Triangulation, shape.geometry),
-                    product if product.is_a("IfcGrid") else None,
+    def _read_curves(
+        self, products: list[entity_instance], context_ids: list[int]
+    ) -> None:
+        if not products or not context_ids:
+            return
+        shown: defaultdict[tuple[int, int], set[int]] = defaultdict(set)
+        iterator = create_curve_iterator(self.ifc_file, products, context_ids)
+        if iterator.initialize():
+            while True:
+                shape = cast(TriangulationElement, iterator.get())
+                step_id = cast(int, shape.id)
+                geometry = cast(Triangulation, shape.geometry)
+                # A geometry id starts with the id of its representation.
+                representation_id = int(cast(str, geometry.id).split("-")[0])
+                shown[step_id, representation_id].update(geometry.edges_item_ids)
+                self._store_curves(
+                    self.ifc_file.by_id(step_id),
+                    geometry,
+                    transposed(shape.transformation.matrix),
                 )
-                if definitions:
-                    matrix = shape.transformation.matrix
-                    self._placements[step_id] = (transposed(matrix), definitions)
-            except Exception as ex:
-                raise SpeckleException(
-                    f"Failed to convert curve geometry with id: {step_id}"
-                ) from ex
-            if not iterator.next():
-                break
+                if not iterator.next():
+                    break
+        reader = ItemReader(self.ifc_file, "IfcCurve")
+        for product in products:
+            try:
+                self._read_refused_curves(product, reader, shown, context_ids)
+            except Exception:
+                logger.warning(
+                    "Left out lines of product #%d", product.id(), exc_info=True
+                )
+
+    def _read_refused_curves(
+        self,
+        product: entity_instance,
+        reader: ItemReader,
+        shown: dict[tuple[int, int], set[int]],
+        context_ids: list[int],
+    ) -> None:
+        """IfcOpenShell leaves out a full IfcCircle, and every line of a set that
+        holds one, a point or an untrimmed IfcLine (ENG-12412). Read one by one, each
+        curve has a shape."""
+        for representation in product.Representation.Representations or ():
+            context = representation.ContextOfItems
+            if context is None or context.id() not in context_ids:
+                continue
+            already: set[int] = set()
+            for name in _representation_names(representation, self._names):
+                already |= shown.get((product.id(), name), set())
+            if reader.ids_in(representation.Items) <= already:
+                continue
+            for item, transform in reader.read(representation.Items):
+                if item.is_a("IfcLine") or _reported_id(item) in already:
+                    continue
+                curve = self._placed_curve(item.id(), transform.tobytes())
+                if curve is None:
+                    self._curves_without_shape.add(item.id())
+                    continue
+                self._store_curves(product, curve, self._transform_of(product))
+
+    def _shape_placed_curve(
+        self, item_id: int, transform: bytes
+    ) -> CurveDrawing | None:
+        try:
+            shape = create_curve_item_shape(self.ifc_file.by_id(item_id))
+        except Exception:
+            return None
+        if not shape.edges:
+            return None
+        return placed_curve(shape, np.frombuffer(transform).reshape(4, 4))
+
+    def _store_curves(
+        self,
+        product: entity_instance,
+        geometry: Triangulation | CurveDrawing,
+        transform: list[float],
+    ) -> None:
+        self.curve_geometries_count += 1
+        try:
+            definitions = self._definitions.curve_definitions_for(
+                geometry, self.ifc_file, product, transposed(transform)
+            )
+        except Exception as ex:
+            raise SpeckleException(
+                f"Failed to convert curve geometry with id: {product.id()}"
+            ) from ex
+        if definitions:
+            self._store_placement(product.id(), transform, definitions)
+
+    def _store_placement(
+        self, step_id: int, transform: list[float], definitions: list
+    ) -> None:
+        existing = self._placements.get(step_id)
+        if existing is None:
+            self._placements[step_id] = (transform, definitions)
+            return
+        # ENG-12411: one product can yield one curve shape per representation.
+        self._placements[step_id] = (existing[0], [*existing[1], *definitions])
 
     # ── spatial tree ─────────────────────────────────────────────────────────
 
@@ -398,6 +600,7 @@ class ImportJob:
             name,
             storey_name=self._current_storey_name,
             placement=placement,
+            hints=self._hints,
         )
 
     @staticmethod

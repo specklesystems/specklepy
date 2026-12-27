@@ -1,3 +1,4 @@
+import logging
 import math
 from typing import Any, Tuple
 
@@ -9,6 +10,8 @@ from ifcopenshell.util.unit import (
     get_project_unit,
 )
 
+logger = logging.getLogger(__name__)
+
 UNIT_MAPPING = {
     "IfcQuantityLength": "LENGTHUNIT",
     "IfcQuantityArea": "AREAUNIT",
@@ -19,11 +22,54 @@ UNIT_MAPPING = {
 }
 
 
+class ExportHints:
+    """IFC types and dotted set names, keyed by the eav path flatten writes.
+
+    One type per property path: a later value of another type takes the first one.
+    """
+
+    def __init__(self) -> None:
+        self._types: dict[str, str] = {}
+        self._mixed: set[str] = set()
+        self._set_names: dict[str, str] = {}
+
+    def note_single(self, path: str, ifc_type: str) -> None:
+        first = self._types.get(path)
+        if first is None:
+            self._types[path] = ifc_type
+        elif first != ifc_type:
+            self._mixed.add(path)
+
+    def note_set(self, set_path: str, name: object) -> None:
+        if isinstance(name, str) and "." in name:
+            self._set_names[set_path] = name
+
+    def write_value_types(self, builder: object) -> None:
+        add = builder.add_model_property
+        for path, ifc_type in self._types.items():
+            add(f"ifc.valueType.{path}", ifc_type)
+        if self._mixed:
+            logger.info(
+                "%d properties have a later value of another IFC type",
+                len(self._mixed),
+            )
+
+    def write_set_names(self, builder: object) -> None:
+        add = builder.add_model_property
+        for set_path, name in self._set_names.items():
+            add(f"ifc.setName.{set_path}", name)
+
+
 def extract_properties(
-    element: entity_instance, property_units: bool = False
+    element: entity_instance,
+    property_units: bool = False,
+    hints: ExportHints | None = None,
 ) -> dict[str, object]:
     """With ``property_units``, a number that has a unit is ``{name, value, units}``."""
-    (psets, qtos) = _get_ifc_object_properties(element, property_units)
+    kept_types: dict[str, dict[object, dict[str, str]]] = {}
+    (psets, qtos) = _get_ifc_object_properties(
+        element, property_units, kept_types if hints is not None else None
+    )
 
     properties: dict[str, object] = {
         "Attributes": _get_attributes(element),
@@ -38,10 +84,14 @@ def extract_properties(
         properties["Element Type Property Sets"] = _get_ifc_element_type_properties(
             ifc_type,
             property_units,
+            kept_types if hints is not None else None,
         )
         properties["Element Type Attributes"] = _get_attributes(
             ifc_type,
         )
+
+    if hints is not None:
+        _note_kept_hints(hints, properties, kept_types)
 
     # FEA-716: `IfcRelAssociatesMaterial`/`IfcRelAssociatesClassification` are data
     # associations (IfcRelAssociates*), not property sets, so _get_ifc_object_properties
@@ -224,24 +274,87 @@ def _get_attributes(element: entity_instance) -> dict[str, object]:
     return element.get_info(True, False, scalar_only=True)
 
 
-def _get_ifc_element_type_properties(
-    element: entity_instance, property_units: bool
+def _numbered_property_sets(
+    entries: list[tuple[str | None, Any]],
+) -> dict[str | None, Any]:
+    """Keep every named set. The last set of a name keeps that name, as last-wins did.
+    Earlier sets of the same name get `` (2)``, `` (3)``, … on the full original
+    name, skipping names already reserved or assigned (ENG-12341).
+    """
+    unnamed = [props for name, props in entries if name is None]
+    named = [(name, props) for name, props in entries if name is not None]
+
+    last_index: dict[str, int] = {}
+    for index, (name, _) in enumerate(named):
+        last_index[name] = index
+
+    assigned: list[str | None] = [None] * len(named)
+    used: set[str] = set()
+    for name, index in last_index.items():
+        assigned[index] = name
+        used.add(name)
+
+    next_suffix: dict[str, int] = {}
+    for index, (name, _) in enumerate(named):
+        if assigned[index] is not None:
+            continue
+        suffix = next_suffix.get(name, 2)
+        candidate = f"{name} ({suffix})"
+        while candidate in used:
+            suffix += 1
+            candidate = f"{name} ({suffix})"
+        assigned[index] = candidate
+        used.add(candidate)
+        next_suffix[name] = suffix + 1
+
+    result: dict[str | None, Any] = {
+        assigned[index]: named[index][1] for index in range(len(named))
+    }
+    if unnamed:
+        result[None] = unnamed[-1]
+    return result
+
+
+def _split_types(
+    entries: list[tuple[str | None, tuple[dict[str, Any], dict[str, str]]]],
+    group: str,
+    kept_types: dict[str, dict[object, dict[str, str]]] | None,
 ) -> dict[str, object]:
-    result: dict[str, object] = {}
+    """The numbered sets; their types go to ``kept_types`` under the same names."""
+    numbered = _numbered_property_sets(entries)
+    if kept_types is not None:
+        kept_types[group] = {name: types for name, (_, types) in numbered.items()}
+    return {name: properties for name, (properties, _) in numbered.items()}
+
+
+def _get_ifc_element_type_properties(
+    element: entity_instance,
+    property_units: bool,
+    kept_types: dict[str, dict[object, dict[str, str]]] | None = None,
+) -> dict[str, object]:
+    entries: dict[int, tuple[str | None, tuple[dict[str, Any], dict[str, str]]]] = {}
     for definition in element.HasPropertySets or []:
         if not definition.is_a("IfcPropertySet"):
             continue
 
-        result[definition.Name] = _get_properties(
-            definition.HasProperties, property_units
-        )
-    return result
+        types: dict[str, str] = {}
+        properties = _get_properties(definition.HasProperties, property_units, types)
+        # A set that is related twice counts where it stands last, as last-wins did.
+        entries.pop(definition.id(), None)
+        entries[definition.id()] = (definition.Name, (properties, types))
+    return _split_types(
+        list(entries.values()), "Element Type Property Sets", kept_types
+    )
 
 
 def _get_ifc_object_properties(
-    element: entity_instance, property_units: bool
+    element: entity_instance,
+    property_units: bool,
+    kept_types: dict[str, dict[object, dict[str, str]]] | None = None,
 ) -> Tuple[dict[str, object], dict[str, object]]:
-    psets: dict[str, object] = {}
+    pset_entries: dict[
+        int, tuple[str | None, tuple[dict[str, Any], dict[str, str]]]
+    ] = {}
     qtos: dict[str, object] = {}
 
     for rel in getattr(element, "IsDefinedBy", []):
@@ -254,11 +367,17 @@ def _get_ifc_object_properties(
 
         try:
             if definition.is_a("IfcPropertySet"):
-                set_name = definition.Name
-                properties = _get_properties(definition.HasProperties, property_units)
+                types: dict[str, str] = {}
+                properties = _get_properties(
+                    definition.HasProperties, property_units, types
+                )
 
                 if properties:
-                    psets[set_name] = properties
+                    pset_entries.pop(definition.id(), None)
+                    pset_entries[definition.id()] = (
+                        definition.Name,
+                        (properties, types),
+                    )
 
             elif definition.is_a("IfcElementQuantity"):
                 quantities_data = _get_quantities(definition.Quantities, element)
@@ -272,11 +391,37 @@ def _get_ifc_object_properties(
             print(f"Skipping {definition}")
             continue
 
-    return (psets, qtos)
+    return (
+        _split_types(list(pset_entries.values()), "Property Sets", kept_types),
+        qtos,
+    )
+
+
+def _note_kept_hints(
+    hints: ExportHints,
+    properties: dict[str, object],
+    kept_types: dict[str, dict[object, dict[str, str]]],
+) -> None:
+    for group in ("Property Sets", "Element Type Property Sets"):
+        sets = properties.get(group)
+        if not isinstance(sets, dict):
+            continue
+        types_by_set = kept_types.get(group, {})
+        for set_name in sets:
+            set_path = f"properties.{group}.{set_name}"
+            hints.note_set(set_path, set_name)
+            for prop_name, ifc_type in types_by_set.get(set_name, {}).items():
+                hints.note_single(f"{set_path}.{prop_name}", ifc_type)
+    quantities = properties.get("Quantities")
+    if isinstance(quantities, dict):
+        for set_name in quantities:
+            hints.note_set(f"properties.Quantities.{set_name}", set_name)
 
 
 def _get_properties(
-    properties: entity_instance, property_units: bool
+    properties: entity_instance,
+    property_units: bool,
+    types: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """
     There already exists a canonical way to get properties
@@ -297,18 +442,20 @@ def _get_properties(
                 result[name] = (
                     {"name": name, "value": value, "units": units} if units else value
                 )
+                if types is not None and hasattr(val, "is_a"):
+                    types[name] = val.is_a()
         elif prop.is_a("IfcPropertyListValue"):
             values = getattr(prop, "ListValues", None)
             if values:
-                result[name] = [
-                    v.wrappedValue if hasattr(v, "wrappedValue") else v for v in values
-                ]
+                result[name] = _one_or_many(name, prop, values, property_units)
+                if types is not None:
+                    types.pop(name, None)
         elif prop.is_a("IfcPropertyEnumeratedValue"):
             values = getattr(prop, "EnumerationValues", None)
             if values:
-                result[name] = [
-                    v.wrappedValue if hasattr(v, "wrappedValue") else v for v in values
-                ]
+                result[name] = _one_or_many(name, prop, values, property_units)
+                if types is not None:
+                    types.pop(name, None)
 
         # elif prop.is_a("IfcPropertyTableValue"):
         #     properties[name] = #not sure if we want to support these...
@@ -320,21 +467,47 @@ def _get_properties(
     return result
 
 
-def _get_property_units(prop: entity_instance, value: Any) -> str | None:
+def _one_or_many(
+    name: str, prop: entity_instance, values: Any, property_units: bool
+) -> Any:
+    unwrapped = [v.wrappedValue if hasattr(v, "wrappedValue") else v for v in values]
+    # ENG-12521: the bundle skips a list, so one chosen value is stored as that value.
+    if len(unwrapped) != 1:
+        return unwrapped
+    value = unwrapped[0]
+    units = _get_property_units(prop, value, values[0]) if property_units else None
+    return {"name": name, "value": value, "units": units} if units else value
+
+
+def _get_property_units(
+    prop: entity_instance, value: Any, measure: Any = None
+) -> str | None:
     if isinstance(value, bool) or not isinstance(value, int | float):
         return None
     try:
-        return _read_property_units(prop)
+        return _read_property_units(prop, measure)
     except (AttributeError, LookupError, RuntimeError, TypeError):
         # Whatever a malformed file holds in place of a unit must not cost the value.
         return None
 
 
-def _read_property_units(prop: entity_instance) -> str | None:
+def _read_property_units(prop: entity_instance, measure: Any = None) -> str | None:
     """The unit of a single value: its own, else the project's for its measure type."""
-    unit = prop.Unit
+    if measure is None:
+        unit = prop.Unit
+        nominal = prop.NominalValue
+    else:
+        # ENG-12521: a list has Unit; an enumerated value has it on the enumeration.
+        try:
+            unit = prop.Unit
+        except AttributeError:
+            unit = None
+        if unit is None:
+            reference = getattr(prop, "EnumerationReference", None)
+            unit = getattr(reference, "Unit", None) if reference is not None else None
+        nominal = measure
     if unit is None:
-        unit_type = get_measure_unit_type(prop.NominalValue.is_a())
+        unit_type = get_measure_unit_type(nominal.is_a())
         # IfcNumericMeasure is a plain number, which ifcopenshell calls USERDEFINED.
         if unit_type in (None, "USERDEFINED"):
             return None

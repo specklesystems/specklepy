@@ -1,10 +1,14 @@
 import logging
 import multiprocessing
+from typing import cast
 
+import ifcopenshell.geom
 from ifcopenshell import SchemaError, file, ifcopenshell_wrapper, open, sqlite
 from ifcopenshell.entity_instance import entity_instance
 from ifcopenshell.geom import iterator, settings
+from ifcopenshell.ifcopenshell_wrapper import Triangulation
 
+from speckleifc.converter.items import placement_loops
 from specklepy.logging.exceptions import SpeckleException
 
 logger = logging.getLogger(__name__)
@@ -89,6 +93,30 @@ _3D_REPRESENTATION_TYPES = frozenset(
 _DEFAULT_CONTEXT_TYPES = frozenset(("model", "design", "model view", "detail view"))
 
 
+def all_contexts(ifc_file: file) -> list[int]:
+    return [
+        context.id()
+        for context in ifc_file.by_type("IfcGeometricRepresentationContext")
+    ]
+
+
+def lowered(label: object) -> str:
+    """A malformed file can hold a number where IFC has a label."""
+    return label.lower() if isinstance(label, str) else ""
+
+
+def model_contexts(ifc_file: file) -> list[int]:
+    """Ids of the Model-family contexts and their sub-contexts."""
+    ids: set[int] = set()
+    for context in ifc_file.by_type("IfcGeometricRepresentationContext", False):
+        context_type = lowered(context.ContextType)
+        if context_type in _DEFAULT_CONTEXT_TYPES:
+            ids.add(context.id())
+            for sub in context.HasSubContexts or ():
+                ids.add(sub.id())
+    return sorted(ids)
+
+
 def contexts_for_3d_representations(ifc_file: file) -> list[int]:
     """Context ids IfcOpenShell should read: its own default choice, widened with every
     context a 3D shape representation actually points at.
@@ -102,15 +130,9 @@ def contexts_for_3d_representations(ifc_file: file) -> list[int]:
     selection evidence-based while staying a strict superset of the default, so nothing
     the default converts is lost.
     """
-    ids: set[int] = set()
-    for context in ifc_file.by_type("IfcGeometricRepresentationContext", False):
-        context_type = (context.ContextType or "").lower()
-        if context_type in _DEFAULT_CONTEXT_TYPES:
-            ids.add(context.id())
-            for sub in context.HasSubContexts or ():
-                ids.add(sub.id())
+    ids = set(model_contexts(ifc_file))
     for rep in ifc_file.by_type("IfcShapeRepresentation"):
-        is_3d = (rep.RepresentationType or "").lower() in _3D_REPRESENTATION_TYPES
+        is_3d = lowered(rep.RepresentationType) in _3D_REPRESENTATION_TYPES
         if is_3d and rep.ContextOfItems is not None:
             ids.add(rep.ContextOfItems.id())
     return sorted(ids)
@@ -125,11 +147,16 @@ def create_geometry_iterator(
     # An opening's void is cut from its host's geometry regardless of this filter;
     # the opening's own solid is never something we want to display.
     exclude: list[str] | list[entity_instance] = ["IfcOpeningElement"]
-    # ENG-12391: the iterator waits forever on a product without a GlobalId. It takes
-    # classes or instances, not both.
-    without_guid = [p for p in ifc_file.by_type("IfcProduct") if p.GlobalId is None]
-    if without_guid:
-        exclude = [*ifc_file.by_type("IfcOpeningElement"), *without_guid]
+    # ENG-12391: the iterator waits forever on a product without a text GlobalId, and
+    # crashes on one placed relative to itself. It takes classes or instances, not both.
+    known: dict[int, bool] = {}
+    unreadable = [
+        product
+        for product in ifc_file.by_type("IfcProduct")
+        if not isinstance(product.GlobalId, str) or placement_loops(product, known)
+    ]
+    if unreadable:
+        exclude = [*ifc_file.by_type("IfcOpeningElement"), *unreadable]
     return iterator(
         ifc_settings,
         ifc_file,
@@ -144,7 +171,7 @@ def create_curve_iterator(
 ) -> iterator:
     ifc_settings = _create_iterator_settings()
     ifc_settings.set("dimensionality", ifcopenshell_wrapper.CURVES)
-    ifc_settings.set("weld-vertices", True)
+    _set_curve_quality(ifc_settings)
     if context_ids:
         ifc_settings.set("context-ids", context_ids)
     return iterator(
@@ -153,4 +180,55 @@ def create_curve_iterator(
         multiprocessing.cpu_count(),
         include=products,
         geometry_library=GEOMETRY_LIBRARY,  # type: ignore
+    )
+
+
+def product_has_solid_representation(product: entity_instance) -> bool:
+    """True when a representation is a solid, including a mapped solid source."""
+    representation = getattr(product, "Representation", None)
+    if representation is None:
+        return False
+    try:
+        return any(
+            _representation_is_solid(rep)
+            for rep in representation.Representations or ()
+        )
+    except Exception:
+        # A malformed representation, or a map of itself, must not fail the import.
+        return False
+
+
+def _representation_is_solid(representation: entity_instance) -> bool:
+    rtype = lowered(representation.RepresentationType)
+    if rtype == "mappedrepresentation":
+        for item in representation.Items or ():
+            if not item.is_a("IfcMappedItem"):
+                continue
+            source = item.MappingSource
+            mapped = getattr(source, "MappedRepresentation", None) if source else None
+            if mapped is not None and _representation_is_solid(mapped):
+                return True
+        return False
+    return rtype in _3D_REPRESENTATION_TYPES
+
+
+def _set_curve_quality(ifc_settings: settings) -> None:
+    """``curves_to_speckle`` joins edges by their vertices, so those must be welded.
+    The deflection of a mesh would turn a circle of 1 m into a pentagon."""
+    ifc_settings.set("weld-vertices", True)
+    ifc_settings.set("mesher-linear-deflection", 0.01)
+    ifc_settings.set("mesher-angular-deflection", 0.1)
+
+
+def create_curve_item_shape(item: entity_instance) -> Triangulation:
+    """One curve on its own, in metres and without any placement."""
+    ifc_settings = _create_iterator_settings()
+    _set_curve_quality(ifc_settings)
+    return cast(
+        Triangulation,
+        ifcopenshell.geom.create_shape(
+            ifc_settings,
+            item,
+            geometry_library=GEOMETRY_LIBRARY,  # type: ignore
+        ),
     )
