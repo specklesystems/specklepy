@@ -5,6 +5,7 @@ from __future__ import annotations
 import numpy as np
 from ifcopenshell.entity_instance import entity_instance
 
+from speckleifc.converter.geometry import COORD_LIMIT_M
 from speckleifc.converter.items import ItemReader, PlacedItem
 from specklepy.objects.geometry import Point, PointCloud
 from specklepy.objects.other import RenderMaterial
@@ -15,6 +16,8 @@ _DEFAULT_DIFFUSE = (
 POINT_ITEMS = ("IfcCartesianPoint", "IfcCartesianPointList3D")
 # Structural tools store a beam centre of gravity and a reference point this way.
 _SKIP_POINT_IDENTIFIERS = frozenset({"cog"})
+# A product with a mesh shows no lines of these either (ENG-11487).
+_HIDDEN_BESIDE_MESH = frozenset({"axis", "footprint"})
 _STRUCTURAL_REFERENCE_CLASSES = (
     "IfcBeam",
     "IfcColumn",
@@ -38,11 +41,11 @@ def default_point_material() -> RenderMaterial:
 
 
 def point_geometries(
-    product: entity_instance, reader: ItemReader
+    product: entity_instance, reader: ItemReader, has_mesh: bool
 ) -> list[Point | PointCloud]:
     """Local-metre Point or PointCloud for each point item of ``product``."""
     geometries: list[Point | PointCloud] = []
-    for item, transform in _point_items(product, reader):
+    for item, transform in _point_items(product, reader, has_mesh):
         points = _placed_points(item, transform, reader.unit_scale)
         if not points:
             continue
@@ -56,11 +59,38 @@ def point_geometries(
     return geometries
 
 
-def _point_items(product: entity_instance, reader: ItemReader) -> list[PlacedItem]:
+def within_limit(
+    geometries: list[Point | PointCloud], placement: list[float]
+) -> tuple[list[Point | PointCloud], int]:
+    """What stands within the limit of the lines, and how many points do not."""
+    matrix = np.array(placement, dtype=float).reshape(4, 4)
+    kept: list[Point | PointCloud] = []
+    left_out = 0
+    for geometry in geometries:
+        points = geometry.points if isinstance(geometry, PointCloud) else [geometry]
+        local = np.array([(p.x, p.y, p.z, 1.0) for p in points])
+        with np.errstate(invalid="ignore"):
+            # A comparison with NaN is false, so this drops what is not finite too.
+            near = (np.abs(local @ matrix.T) <= COORD_LIMIT_M).all(axis=1)
+        if near.all():
+            kept.append(geometry)
+            continue
+        left_out += int((~near).sum())
+        if isinstance(geometry, PointCloud) and near.any():
+            geometry.points = [p for p, ok in zip(points, near, strict=True) if ok]
+            kept.append(geometry)
+    return kept, left_out
+
+
+def _point_items(
+    product: entity_instance, reader: ItemReader, has_mesh: bool
+) -> list[PlacedItem]:
     found: list[PlacedItem] = []
     for shape in product.Representation.Representations or ():
         identifier = (shape.RepresentationIdentifier or "").lower()
         if identifier in _SKIP_POINT_IDENTIFIERS:
+            continue
+        if has_mesh and identifier in _HIDDEN_BESIDE_MESH:
             continue
         if identifier == "reference" and any(
             product.is_a(ifc_class) for ifc_class in _STRUCTURAL_REFERENCE_CLASSES

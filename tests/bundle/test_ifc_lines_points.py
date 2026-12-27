@@ -8,12 +8,14 @@ import duckdb
 import numpy as np
 import pytest
 
+ifcopenshell = pytest.importorskip("ifcopenshell")
 api = pytest.importorskip("ifcopenshell.api")
 
 from speckleifc.ifc_geometry_processing import open_ifc  # noqa: E402
 from speckleifc.importer import ImportJob  # noqa: E402
 from specklepy.bundle.sgeo import decode  # noqa: E402
 from specklepy.bundle.spec import NodeKind, Rel  # noqa: E402
+from specklepy.logging.exceptions import SpeckleException  # noqa: E402
 from specklepy.objects.geometry import Point, PointCloud, Polyline  # noqa: E402
 from tests.bundle.time_limit import time_limit  # noqa: E402
 
@@ -1363,3 +1365,89 @@ def test_a_point_placed_relative_to_itself_does_not_crash_the_import(model, capl
         model.run()
 
     assert f"Left out the points of product #{product.id()}" in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("dimension", "axes"),
+    [
+        (3, {"Axis1": (-1.0, 0.0, 0.0)}),
+        (3, {"Axis1": (0.6, 0.8, 0.0), "Axis3": (0.0, 0.0, -1.0)}),
+        (3, {"Axis2": (0.0, -1.0, 0.0), "Axis3": (0.0, 0.6, 0.8)}),
+        (2, {"Axis1": (2.0, 0.0), "Axis2": (0.0, 2.0)}),
+        (2, {"Axis1": (0.6, 0.8), "Axis2": (0.0, 1.0)}),
+    ],
+)
+def test_a_point_of_a_map_stands_on_its_line_whatever_axes_are_given(
+    model, dimension, axes
+):
+    target = _operator(model, dimension, (5000, 2000, 0))
+    for name, ratios in axes.items():
+        direction = model.f.create_entity("IfcDirection", DirectionRatios=ratios)
+        setattr(target, name, direction)
+    far_end = (3000, 4000, 1000)
+    line, point = (
+        model.product(
+            "IfcBuildingElementProxy",
+            [_in_model(model, _mapped(model, [item], target))],
+        )
+        for item in (model.polyline((0, 0, 0), far_end), model.point(*far_end))
+    )
+    model.run()
+
+    [drawn] = _polylines(model, line.GlobalId)
+    [placed] = _points(model, point.GlobalId)
+    assert placed == pytest.approx(drawn.value[-3:])
+
+
+def test_points_out_of_reach_are_left_out_with_one_warning(model, caplog):
+    near = model.point(1000, 0, 0)
+    clouds = [
+        model.f.create_entity("IfcCartesianPointList3D", CoordList=rows)
+        for rows in (
+            [(0.0, 0.0, 0.0), (2e14, 0.0, 0.0), (2000.0, 0.0, 0.0)],
+            [(2e14, 0.0, 0.0)],
+        )
+    ]
+    product = model.product(
+        "IfcBuildingElementProxy",
+        [
+            _in_model(model, item)
+            for item in (near, model.point(2e14, 0, 0), model.point(12345.5, 0, 0))
+        ]
+        + [_in_model(model, cloud) for cloud in clouds],
+    )
+    moved_away = model.product("IfcBuildingElementProxy", [_in_model(model, near)])
+    moved_away.ObjectPlacement.RelativePlacement = model.f.create_entity(
+        "IfcAxis2Placement3D", Location=model.point(2e14, 0, 0)
+    )
+    # A file can hold a number that is read as infinite; the API refuses to make one.
+    text = model.f.to_string()
+    assert text.count("12345.5") == 1
+    model.f = ifcopenshell.file.from_string(text.replace("12345.5", "1.E+400"))
+    with caplog.at_level("WARNING"):
+        model.run()
+
+    xs = sorted(x for x, _y, _z in _points(model, product.GlobalId))
+    assert xs == pytest.approx([0.0, 1.0, 2.0])
+    assert _points(model, moved_away.GlobalId) == []
+    assert "Left out 5 points beyond 100000 km" in caplog.text
+
+
+@pytest.mark.parametrize("has_mesh", [True, False])
+def test_footprint_and_axis_points_show_only_without_a_mesh(model, has_mesh):
+    drawings = [
+        model.representation(name, "Curve2D", [model.point(x, 0, 0)])
+        for name, x in (("Axis", 1000), ("FootPrint", 2000))
+    ]
+    body = model.f.by_guid(CUBE_GUID).Representation.Representations[0]
+    wall = model.product("IfcWall", [body, *drawings] if has_mesh else drawings)
+    model.run()
+
+    kinds = [kind for kind, _content, _name in model.displayed(wall.GlobalId)]
+    assert kinds == (["mesh"] if has_mesh else ["points", "points"])
+
+
+def test_a_file_without_any_shape_is_refused(tmp_path):
+    empty = _Model(tmp_path, fixture=False)
+    with pytest.raises(SpeckleException, match="Failed to find any geometry"):
+        empty.run()

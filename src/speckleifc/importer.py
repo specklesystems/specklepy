@@ -37,7 +37,7 @@ from speckleifc.converter.node import (
     SystemManager,
 )
 from speckleifc.converter.object import Placement, convert_object, product_parent_of
-from speckleifc.converter.points import POINT_ITEMS, point_geometries
+from speckleifc.converter.points import POINT_ITEMS, point_geometries, within_limit
 from speckleifc.ifc_geometry_processing import (
     all_contexts,
     contexts_for_3d_representations,
@@ -239,14 +239,15 @@ class ImportJob:
 
         # ENG-12367: a file of lines has no 3D iterator yield.
         self._pre_process_curves(with_mesh, without_mesh)
-        self._pre_process_points()
+        self._pre_process_points(with_mesh)
         if not found_3d and not self._placements:
             raise SpeckleException("Failed to find any geometry in file")
 
-    def _pre_process_points(self) -> None:
+    def _pre_process_points(self, with_mesh: set[int]) -> None:
         # ENG-12372: IfcOpenShell does not shape IfcCartesianPoint items.
         # Annotations keep their points; their lines and text stay out.
         reader = ItemReader(self.ifc_file, *POINT_ITEMS)
+        left_out = 0
         for product in self.ifc_file.by_type("IfcProduct"):
             if (
                 product.Representation is None
@@ -255,18 +256,30 @@ class ImportJob:
             ):
                 continue
             try:
-                self._store_points(product, reader)
+                left_out += self._store_points(
+                    product, reader, product.id() in with_mesh
+                )
             except Exception:
                 logger.warning(
                     "Left out the points of product #%d", product.id(), exc_info=True
                 )
 
-    def _store_points(self, product: entity_instance, reader: ItemReader) -> None:
-        geometries = point_geometries(product, reader)
+        if left_out:
+            logger.warning("Left out %d points beyond 100000 km", left_out)
+
+    def _store_points(
+        self, product: entity_instance, reader: ItemReader, has_mesh: bool
+    ) -> int:
+        """Returns how many points are too far away to store."""
+        geometries = point_geometries(product, reader, has_mesh)
+        if not geometries:
+            return 0
+        transform = self._transform_of(product)
+        geometries, left_out = within_limit(geometries, transform)
         if geometries:
-            transform = self._transform_of(product)
             definitions = self._definitions.point_definitions_for(geometries)
             self._store_placement(product.id(), transform, definitions)
+        return left_out
 
     def _transform_of(self, product: entity_instance) -> list[float]:
         existing = self._placements.get(product.id())

@@ -8,13 +8,15 @@ from functools import cached_property
 
 import ifcopenshell.geom
 import numpy as np
-from ifcopenshell import file
+from ifcopenshell import file, ifcopenshell_wrapper
 from ifcopenshell.entity_instance import entity_instance
 from ifcopenshell.util.unit import calculate_unit_scale
 
 logger = logging.getLogger(__name__)
 
 PlacedItem = tuple[entity_instance, np.ndarray]
+# Long enough to keep its digits beside an origin thousands of kilometres away.
+_PROBE_STEP = 10_000.0
 
 
 class ItemReader:
@@ -56,8 +58,54 @@ class ItemReader:
                     yield from self._walk(mapped.Items, transform @ own)
 
     def _mapped_item_transform(self, item: entity_instance) -> np.ndarray:
-        target = _operator_matrix(item.MappingTarget, self.unit_scale)
-        return target @ _placement_matrix(item.MappingSource.MappingOrigin)
+        """Shapes a path of three steps in the place of the map's own items.
+
+        IfcOpenShell departs from the IFC rules for some map operators, and this item
+        has to stay with the lines that it shapes from the same map.
+        """
+        probe = self._probe_file
+        source = probe.create_entity(
+            "IfcRepresentationMap",
+            MappingOrigin=probe.add(item.MappingSource.MappingOrigin),
+            MappedRepresentation=self._probe,
+        )
+        mapped = probe.create_entity(
+            "IfcMappedItem",
+            MappingSource=source,
+            MappingTarget=probe.add(item.MappingTarget),
+        )
+        settings = ifcopenshell.geom.settings()
+        settings.set("dimensionality", ifcopenshell_wrapper.CURVES)
+        settings.set("weld-vertices", False)
+        shape = ifcopenshell.geom.create_shape(settings, mapped)
+        steps = (
+            np.array(shape.verts).reshape(-1, 3)[list(shape.edges)].reshape(-1, 2, 3)
+        )
+        if len(steps) != 3 or not np.isfinite(steps).all():
+            raise ValueError(f"No place for mapped item #{item.id()}")
+        matrix = np.eye(4)
+        matrix[:3, :3] = (steps[:, 1] - steps[:, 0]).T / _PROBE_STEP
+        # The probe file has no unit of its own, so only its origin needs one.
+        matrix[:3, 3] = steps[0, 0] * self.unit_scale
+        return matrix
+
+    @cached_property
+    def _probe_file(self) -> file:
+        return file(schema=self._file.schema_identifier)
+
+    @cached_property
+    def _probe(self) -> entity_instance:
+        probe = self._probe_file
+        s = _PROBE_STEP
+        corners = [(0.0, 0.0, 0.0), (s, 0.0, 0.0), (s, s, 0.0), (s, s, s)]
+        path = probe.create_entity(
+            "IfcPolyline",
+            Points=[
+                probe.create_entity("IfcCartesianPoint", Coordinates=corner)
+                for corner in corners
+            ],
+        )
+        return probe.create_entity("IfcShapeRepresentation", Items=[path])
 
     def _is_wanted(self, item: entity_instance) -> bool:
         return any(item.is_a(ifc_class) for ifc_class in self._classes)
@@ -116,41 +164,3 @@ def _placement_matrix(placement: entity_instance) -> np.ndarray:
     if not np.isfinite(matrix).all():
         raise ValueError(f"No finite placement in #{placement.id()}")
     return matrix
-
-
-def _operator_matrix(operator: entity_instance, unit_scale: float) -> np.ndarray:
-    """An IfcCartesianTransformationOperator, which IfcOpenShell only applies inside
-    a shape."""
-    z = _unit(_direction(operator, "Axis3", (0.0, 0.0, 1.0)))
-    x = _direction(operator, "Axis1", (1.0, 0.0, 0.0))
-    x = x - np.dot(x, z) * z
-    if np.linalg.norm(x) < 1e-9:
-        x = np.cross((0.0, 1.0, 0.0), z)
-    x = _unit(x)
-    y = np.cross(z, x)
-    if np.dot(y, _direction(operator, "Axis2", tuple(y))) < 0:
-        y = -y
-
-    scale = 1.0 if operator.Scale is None else operator.Scale
-    scale2 = getattr(operator, "Scale2", None)
-    scale3 = getattr(operator, "Scale3", None)
-    matrix = np.eye(4)
-    matrix[:3, 0] = x * scale
-    matrix[:3, 1] = y * (scale if scale2 is None else scale2)
-    if operator.is_a("IfcCartesianTransformationOperator3D"):
-        matrix[:3, 2] = z * (scale if scale3 is None else scale3)
-    origin = operator.LocalOrigin.Coordinates
-    matrix[: len(origin), 3] = np.array(origin) * unit_scale
-    return matrix
-
-
-def _direction(operator: entity_instance, name: str, default: tuple) -> np.ndarray:
-    direction = getattr(operator, name, None)
-    ratios = default if direction is None else direction.DirectionRatios
-    vector = np.zeros(3)
-    vector[: len(ratios)] = ratios
-    return vector
-
-
-def _unit(vector: np.ndarray) -> np.ndarray:
-    return vector / np.linalg.norm(vector)

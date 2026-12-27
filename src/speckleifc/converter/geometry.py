@@ -26,7 +26,7 @@ from specklepy.objects.other import RenderMaterial
 
 # Larger than the earth, so no place on it. Grid eastings that prefix the zone
 # number reach about 60,500,000 m, so the limit sits above that.
-_CURVE_COORD_LIMIT_M = 1e8
+COORD_LIMIT_M = 1e8
 
 
 @dataclass
@@ -229,7 +229,7 @@ def _run_drop_reason(
             coord = _placed_coord(local, placement, axis)
             if not math.isfinite(coord):
                 return "infinite"
-            if abs(coord) > _CURVE_COORD_LIMIT_M:
+            if abs(coord) > COORD_LIMIT_M:
                 oversized = True
     return "size" if oversized else None
 
