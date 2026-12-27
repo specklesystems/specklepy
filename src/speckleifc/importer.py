@@ -231,13 +231,23 @@ class ImportJob:
                 )
                 if definitions:
                     matrix = shape.transformation.matrix
-                    self._placements[step_id] = (transposed(matrix), definitions)
+                    self._store_placement(step_id, transposed(matrix), definitions)
             except Exception as ex:
                 raise SpeckleException(
                     f"Failed to convert curve geometry with id: {step_id}"
                 ) from ex
             if not iterator.next():
                 break
+
+    def _store_placement(
+        self, step_id: int, transform: list[float], definitions: list
+    ) -> None:
+        existing = self._placements.get(step_id)
+        if existing is None:
+            self._placements[step_id] = (transform, definitions)
+            return
+        # ENG-12411: one product can yield one curve shape per representation.
+        self._placements[step_id] = (existing[0], [*existing[1], *definitions])
 
     # ── spatial tree ─────────────────────────────────────────────────────────
 
