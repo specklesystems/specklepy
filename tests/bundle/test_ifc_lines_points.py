@@ -1352,3 +1352,14 @@ def test_a_curve_without_a_shape_is_counted(model, caplog):
         model.run()
 
     assert "Left out 1 curves that have no shape" in caplog.text
+
+
+def test_a_point_placed_relative_to_itself_does_not_crash_the_import(model, caplog):
+    product = model.product(
+        "IfcBuildingElementProxy", [_in_model(model, model.point(0, 0, 0))]
+    )
+    product.ObjectPlacement.PlacementRelTo = product.ObjectPlacement
+    with caplog.at_level("WARNING"):
+        model.run()
+
+    assert f"Left out the points of product #{product.id()}" in caplog.text

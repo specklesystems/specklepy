@@ -90,8 +90,22 @@ def mapped_representation(item: entity_instance) -> entity_instance | None:
 def product_placement(product: entity_instance) -> list[float]:
     """Row-major, in metres."""
     placement = product.ObjectPlacement
-    matrix = np.eye(4) if placement is None else _placement_matrix(placement)
-    return matrix.reshape(-1).tolist()
+    if placement is None:
+        return np.eye(4).reshape(-1).tolist()
+    _refuse_placement_loop(placement)
+    return _placement_matrix(placement).reshape(-1).tolist()
+
+
+def _refuse_placement_loop(placement: entity_instance) -> None:
+    """IfcOpenShell follows a loop until the process crashes, which no ``except`` can
+    catch."""
+    seen: set[int] = set()
+    parent: entity_instance | None = placement
+    while parent is not None:
+        if parent.id() in seen:
+            raise ValueError(f"Placement #{placement.id()} is relative to itself")
+        seen.add(parent.id())
+        parent = getattr(parent, "PlacementRelTo", None)
 
 
 def _placement_matrix(placement: entity_instance) -> np.ndarray:
