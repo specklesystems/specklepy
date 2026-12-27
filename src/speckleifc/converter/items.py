@@ -63,6 +63,8 @@ class ItemReader:
         IfcOpenShell departs from the IFC rules for some map operators, and this item
         has to stay with the lines that it shapes from the same map.
         """
+        _refuse_loop(item.MappingSource.MappingOrigin)
+        _refuse_loop(item.MappingTarget)
         probe = self._probe_file
         source = probe.create_entity(
             "IfcRepresentationMap",
@@ -140,20 +142,34 @@ def product_placement(product: entity_instance) -> list[float]:
     placement = product.ObjectPlacement
     if placement is None:
         return np.eye(4).reshape(-1).tolist()
-    _refuse_placement_loop(placement)
+    if placement_loops(product):
+        raise ValueError(f"Placement #{placement.id()} is relative to itself")
     return _placement_matrix(placement).reshape(-1).tolist()
 
 
-def _refuse_placement_loop(placement: entity_instance) -> None:
+def placement_loops(product: entity_instance) -> bool:
     """IfcOpenShell follows a loop until the process crashes, which no ``except`` can
     catch."""
     seen: set[int] = set()
-    parent: entity_instance | None = placement
-    while parent is not None:
+    parent = product.ObjectPlacement
+    while isinstance(parent, entity_instance):
         if parent.id() in seen:
-            raise ValueError(f"Placement #{placement.id()} is relative to itself")
+            return True
         seen.add(parent.id())
         parent = getattr(parent, "PlacementRelTo", None)
+    return False
+
+
+def _refuse_loop(value: object, above: tuple[int, ...] = ()) -> None:
+    """The same crash, for a file that copies what refers to itself."""
+    if isinstance(value, entity_instance):
+        if value.id() in above:
+            raise ValueError(f"#{value.id()} refers to itself")
+        above = (*above, value.id())
+    elif not isinstance(value, tuple):
+        return
+    for part in value:
+        _refuse_loop(part, above)
 
 
 def _placement_matrix(placement: entity_instance) -> np.ndarray:

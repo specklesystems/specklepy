@@ -8,6 +8,7 @@ from ifcopenshell.entity_instance import entity_instance
 from ifcopenshell.geom import iterator, settings
 from ifcopenshell.ifcopenshell_wrapper import Triangulation
 
+from speckleifc.converter.items import placement_loops
 from specklepy.logging.exceptions import SpeckleException
 
 logger = logging.getLogger(__name__)
@@ -146,11 +147,15 @@ def create_geometry_iterator(
     # An opening's void is cut from its host's geometry regardless of this filter;
     # the opening's own solid is never something we want to display.
     exclude: list[str] | list[entity_instance] = ["IfcOpeningElement"]
-    # ENG-12391: the iterator waits forever on a product without a GlobalId. It takes
-    # classes or instances, not both.
-    without_guid = [p for p in ifc_file.by_type("IfcProduct") if p.GlobalId is None]
-    if without_guid:
-        exclude = [*ifc_file.by_type("IfcOpeningElement"), *without_guid]
+    # ENG-12391: the iterator waits forever on a product without a text GlobalId, and
+    # crashes on one placed relative to itself. It takes classes or instances, not both.
+    unreadable = [
+        product
+        for product in ifc_file.by_type("IfcProduct")
+        if not isinstance(product.GlobalId, str) or placement_loops(product)
+    ]
+    if unreadable:
+        exclude = [*ifc_file.by_type("IfcOpeningElement"), *unreadable]
     return iterator(
         ifc_settings,
         ifc_file,
@@ -182,9 +187,14 @@ def product_has_solid_representation(product: entity_instance) -> bool:
     representation = getattr(product, "Representation", None)
     if representation is None:
         return False
-    return any(
-        _representation_is_solid(rep) for rep in representation.Representations or ()
-    )
+    try:
+        return any(
+            _representation_is_solid(rep)
+            for rep in representation.Representations or ()
+        )
+    except Exception:
+        # A malformed representation, or a map of itself, must not fail the import.
+        return False
 
 
 def _representation_is_solid(representation: entity_instance) -> bool:

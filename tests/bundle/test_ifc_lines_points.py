@@ -1368,6 +1368,43 @@ def test_a_point_placed_relative_to_itself_does_not_crash_the_import(model, capl
     assert f"Left out the points of product #{product.id()}" in caplog.text
 
 
+@pytest.mark.parametrize("drawing", ["line", "circle", "solid"])
+def test_a_shape_placed_relative_to_itself_does_not_crash_the_import(model, drawing):
+    cube = model.f.by_guid(CUBE_GUID).Representation.Representations[0]
+    shape = {
+        "line": _in_model(
+            model,
+            model.f.create_entity(
+                "IfcPolyline", Points=[model.point(0, 0, 0), model.point(1000, 0, 0)]
+            ),
+        ),
+        "circle": _circle_in_model(model),
+        "solid": cube,
+    }[drawing]
+    product = model.product("IfcBuildingElementProxy", [shape])
+    product.ObjectPlacement.PlacementRelTo = product.ObjectPlacement
+    model.run()
+
+    assert model.displayed(CUBE_GUID)
+    assert not model.displayed(product.GlobalId)
+
+
+def test_a_map_whose_target_is_its_own_representation_does_not_crash_the_import(model):
+    item = _mapped(model, [model.circle()], _operator(model, 3, (0, 0, 0)))
+    looped = model.representation("Body", "MappedRepresentation", [item])
+    model.product("IfcBuildingElementProxy", [looped])
+    target = item.MappingTarget
+    text = model.f.to_string()
+    old = f",#{target.id()});"
+    row = next(r for r in text.splitlines() if r.startswith(f"#{item.id()}="))
+    assert row.endswith(old)
+    broken = row.removesuffix(old) + f",#{looped.id()});"
+    model.f = ifcopenshell.file.from_string(text.replace(row, broken))
+    model.run()
+
+    assert model.displayed(CUBE_GUID)
+
+
 @pytest.mark.parametrize(
     ("dimension", "axes"),
     [
@@ -1494,6 +1531,41 @@ def test_a_malformed_value_beside_a_line_does_not_fail_the_import(model, sound, 
     assert model.displayed(CUBE_GUID)
 
 
+@pytest.mark.parametrize("fault", ["maps itself", "holds no entity"])
+def test_a_malformed_map_beside_a_circle_does_not_fail_the_import(model, fault):
+    mapped_representation = model.representation("Odd", "MappedRepresentation", [])
+    item = model.f.create_entity(
+        "IfcMappedItem",
+        MappingSource=model.f.create_entity(
+            "IfcRepresentationMap",
+            MappingOrigin=model.f.create_entity(
+                "IfcAxis2Placement3D", Location=model.point(0, 0, 0)
+            ),
+            MappedRepresentation=mapped_representation,
+        ),
+        MappingTarget=_operator(model, 3, (0, 0, 0)),
+    )
+    mapped_representation.Items = [item]
+    product = model.product("IfcBuildingElementProxy", [_circle_in_model(model)])
+    odd = model.representation("Other", "MappedRepresentation", [item])
+    product.Representation.Representations = [
+        *product.Representation.Representations,
+        odd,
+    ]
+    if fault == "holds no entity":
+        rows, count = re.subn(
+            r"('Other','MappedRepresentation',)\(#\d+\)",
+            r"\1('x')",
+            model.f.to_string(),
+        )
+        assert count == 1
+        model.f = ifcopenshell.file.from_string(rows)
+    model.run()
+
+    assert model.displayed(CUBE_GUID)
+    assert len(_polylines(model, product.GlobalId)) == 1
+
+
 def test_a_product_that_shares_its_global_id_shows_its_own_point(model):
     # the points are read in file order, and the element in the tree is kept
     outside, inside = (
@@ -1508,3 +1580,13 @@ def test_a_product_that_shares_its_global_id_shows_its_own_point(model):
     model.run()
 
     assert _points(model, inside.GlobalId) == [pytest.approx((2, 0, 0))]
+
+
+def test_a_global_id_that_is_a_number_ends_with_an_error_and_not_a_hang(model):
+    cube = f"'{CUBE_GUID}'"
+    text = model.f.to_string()
+    assert text.count(cube) == 1
+    model.f = ifcopenshell.file.from_string(text.replace(cube, "5"))
+
+    with pytest.raises(Exception, match="Failed to find any geometry"):
+        model.run()

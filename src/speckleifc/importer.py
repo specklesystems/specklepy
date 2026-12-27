@@ -26,6 +26,7 @@ from speckleifc.converter.geometry import CurveDrawing, placed_curve, transposed
 from speckleifc.converter.items import (
     ItemReader,
     mapped_representation,
+    placement_loops,
     product_placement,
 )
 from speckleifc.converter.model import emit_georeferencing, emit_source_unit
@@ -296,7 +297,7 @@ class ImportJob:
             product
             for product in self.ifc_file.by_type("IfcProduct")
             if product.Representation is not None
-            and product.GlobalId is not None
+            and isinstance(product.GlobalId, str)
             and product.id() not in with_mesh
             and not (
                 product.id() in without_mesh
@@ -305,6 +306,13 @@ class ImportJob:
             and not product.is_a("IfcFeatureElement")
             and not product.is_a("IfcAnnotation")
         ]
+        looped = {product.id() for product in products if placement_loops(product)}
+        if looped:
+            logger.warning(
+                "Left out lines of %d products placed relative to themselves",
+                len(looped),
+            )
+            products = [product for product in products if product.id() not in looped]
         if not products:
             return
         # ENG-12523: left to itself, IfcOpenShell reads only the Plan contexts for
