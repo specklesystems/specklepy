@@ -1590,3 +1590,30 @@ def test_a_global_id_that_is_a_number_ends_with_an_error_and_not_a_hang(model):
 
     with pytest.raises(Exception, match="Failed to find any geometry"):
         model.run()
+
+
+def test_a_map_target_that_nests_others_does_not_hold_up_the_import(model):
+    target = _operator(model, 3, (1000, 0, 0))
+    for _ in range(40):
+        below, target = target, _operator(model, 3, (1000, 0, 0))
+        target.Axis1 = target.Axis2 = below
+    item = _mapped(model, [model.point(0, 0, 0)], target)
+    model.product("IfcBuildingElementProxy", [_in_model(model, item)])
+    model.run()
+
+    assert model.displayed(CUBE_GUID)
+
+
+def test_a_set_of_sets_is_left_out(model):
+    nested = model.f.create_entity(
+        "IfcGeometricSet", Elements=[model.point(1000, 0, 0)]
+    )
+    for _ in range(40):
+        nested = model.f.create_entity("IfcGeometricSet", Elements=[nested, nested])
+    outer = model.f.create_entity(
+        "IfcGeometricSet", Elements=[model.point(2000, 0, 0), nested]
+    )
+    product = model.product("IfcBuildingElementProxy", [_in_model(model, outer)])
+    model.run()
+
+    assert _points(model, product.GlobalId) == [pytest.approx((2, 0, 0))]

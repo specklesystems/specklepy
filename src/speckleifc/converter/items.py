@@ -46,7 +46,10 @@ class ItemReader:
             if self._is_wanted(item):
                 yield item, transform
             elif item.is_a("IfcGeometricSet"):
-                yield from self._walk(item.Elements, transform)
+                # IFC has no set inside a set, and a file of them never ends.
+                for element in item.Elements or ():
+                    if self._is_wanted(element):
+                        yield element, transform
             elif item.is_a("IfcMappedItem"):
                 mapped = mapped_representation(item)
                 if mapped is not None and self._holds_items(mapped):
@@ -63,8 +66,8 @@ class ItemReader:
         IfcOpenShell departs from the IFC rules for some map operators, and this item
         has to stay with the lines that it shapes from the same map.
         """
-        _refuse_loop(item.MappingSource.MappingOrigin)
-        _refuse_loop(item.MappingTarget)
+        _refuse_nesting(item.MappingSource.MappingOrigin)
+        _refuse_nesting(item.MappingTarget)
         probe = self._probe_file
         source = probe.create_entity(
             "IfcRepresentationMap",
@@ -164,16 +167,16 @@ def placement_loops(product: entity_instance, known: dict[int, bool]) -> bool:
     return loops
 
 
-def _refuse_loop(value: object, above: tuple[int, ...] = ()) -> None:
-    """The same crash, for a file that copies what refers to itself."""
-    if isinstance(value, entity_instance):
-        if value.id() in above:
-            raise ValueError(f"#{value.id()} refers to itself")
-        above = (*above, value.id())
-    elif not isinstance(value, tuple):
-        return
-    for part in value:
-        _refuse_loop(part, above)
+def _refuse_nesting(part: entity_instance) -> None:
+    """An origin or a target holds points and directions, which hold numbers. What
+    goes deeper can lead back to itself, or grow without end when it is copied."""
+    for value in part:
+        if isinstance(value, entity_instance) and any(
+            isinstance(inner, entity_instance)
+            for held in value
+            for inner in (held if isinstance(held, tuple) else (held,))
+        ):
+            raise ValueError(f"#{part.id()} holds more than points and directions")
 
 
 def _placement_matrix(placement: entity_instance) -> np.ndarray:
