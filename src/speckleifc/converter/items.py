@@ -29,7 +29,7 @@ class ItemReader:
     def __init__(self, ifc_file: file, *ifc_classes: str) -> None:
         self._file = ifc_file
         self._classes = ifc_classes
-        self._maps_with_items: dict[int, bool] = {}
+        self._ids_in_map: dict[int, frozenset[int]] = {}
 
     @cached_property
     def unit_scale(self) -> float:
@@ -38,6 +38,24 @@ class ItemReader:
     def read(self, items: Iterable[entity_instance] | None) -> list[PlacedItem]:
         """Transforms are in metres."""
         return list(self._walk(items, np.eye(4)))
+
+    def ids_in(self, items: Iterable[entity_instance] | None) -> frozenset[int]:
+        """Step ids of what ``read`` finds. A map is walked once for all its users."""
+        found: set[int] = set()
+        for item in items or ():
+            if self._is_wanted(item):
+                found.add(item.id())
+            elif item.is_a("IfcGeometricSet"):
+                found.update(
+                    element.id()
+                    for element in item.Elements or ()
+                    if self._is_wanted(element)
+                )
+            elif item.is_a("IfcMappedItem"):
+                mapped = mapped_representation(item)
+                if mapped is not None:
+                    found |= self._ids_in_representation(mapped)
+        return frozenset(found)
 
     def _walk(
         self, items: Iterable[entity_instance] | None, transform: np.ndarray
@@ -52,7 +70,7 @@ class ItemReader:
                         yield element, transform
             elif item.is_a("IfcMappedItem"):
                 mapped = mapped_representation(item)
-                if mapped is not None and self._holds_items(mapped):
+                if mapped is not None and self._ids_in_representation(mapped):
                     try:
                         own = self._mapped_item_transform(item)
                     except Exception:
@@ -115,24 +133,13 @@ class ItemReader:
     def _is_wanted(self, item: entity_instance) -> bool:
         return any(item.is_a(ifc_class) for ifc_class in self._classes)
 
-    def _holds_items(self, representation: entity_instance) -> bool:
+    def _ids_in_representation(self, representation: entity_instance) -> frozenset[int]:
         key = representation.id()
-        if key not in self._maps_with_items:
-            self._maps_with_items[key] = False
-            self._maps_with_items[key] = any(
-                self._is_wanted_or_holds(item) for item in representation.Items or ()
-            )
-        return self._maps_with_items[key]
-
-    def _is_wanted_or_holds(self, item: entity_instance) -> bool:
-        if self._is_wanted(item):
-            return True
-        if item.is_a("IfcGeometricSet"):
-            return any(self._is_wanted(element) for element in item.Elements or ())
-        if item.is_a("IfcMappedItem"):
-            mapped = mapped_representation(item)
-            return mapped is not None and self._holds_items(mapped)
-        return False
+        if key not in self._ids_in_map:
+            # A map that holds itself finds this instead of never ending.
+            self._ids_in_map[key] = frozenset()
+            self._ids_in_map[key] = self.ids_in(representation.Items)
+        return self._ids_in_map[key]
 
 
 def mapped_representation(item: entity_instance) -> entity_instance | None:

@@ -15,8 +15,10 @@ import importlib.metadata
 import logging
 import time
 from collections import defaultdict
+from functools import lru_cache
 from typing import cast
 
+import numpy as np
 from ifcopenshell.entity_instance import entity_instance
 from ifcopenshell.geom import file
 from ifcopenshell.ifcopenshell_wrapper import Triangulation, TriangulationElement
@@ -73,18 +75,21 @@ def _producer() -> Producer:
     return Producer(slug="ifc", version=version)
 
 
-def _representation_names(representation: entity_instance) -> set[int]:
+def _representation_names(
+    representation: entity_instance, known: dict[int, set[int]]
+) -> set[int]:
     """The ids IfcOpenShell can name the shape of a representation after: one that is
-    only a mapped item can take the name of its source."""
-    names = {representation.id()}
-    items = representation.Items or ()
-    while len(items) == 1 and items[0].is_a("IfcMappedItem"):
-        mapped = mapped_representation(items[0])
-        if mapped is None or mapped.id() in names:
-            break
-        names.add(mapped.id())
-        items = mapped.Items or ()
-    return names
+    only a mapped item can take the name of its source. ``known`` keeps a shared map
+    from being read again for each product."""
+    key = representation.id()
+    if key not in known:
+        known[key] = {key}
+        items = representation.Items or ()
+        if len(items) == 1 and items[0].is_a("IfcMappedItem"):
+            mapped = mapped_representation(items[0])
+            if mapped is not None:
+                known[key] = {key} | _representation_names(mapped, known)
+    return known[key]
 
 
 def _reported_id(curve: entity_instance) -> int:
@@ -119,7 +124,11 @@ class ImportJob:
         self._current_storey_name: str | None = None
         self._current_room: BundleObject | None = None
 
+        self._names: dict[int, set[int]] = {}
         self._curves_without_shape: set[int] = set()
+        # Products that share a map ask for the same curves in the same places. The
+        # size keeps a file of many lines from staying in memory.
+        self._placed_curve = lru_cache(maxsize=4096)(self._shape_placed_curve)
         self.geometries_count = 0
         self.curve_geometries_count = 0
         self.geometries_used = 0
@@ -380,20 +389,29 @@ class ImportJob:
             if context is None or context.id() not in context_ids:
                 continue
             already: set[int] = set()
-            for name in _representation_names(representation):
+            for name in _representation_names(representation, self._names):
                 already |= shown.get((product.id(), name), set())
+            if reader.ids_in(representation.Items) <= already:
+                continue
             for item, transform in reader.read(representation.Items):
                 if item.is_a("IfcLine") or _reported_id(item) in already:
                     continue
-                try:
-                    shape = create_curve_item_shape(item)
-                except Exception:
-                    shape = None
-                if shape is None or not shape.edges:
+                curve = self._placed_curve(item.id(), transform.tobytes())
+                if curve is None:
                     self._curves_without_shape.add(item.id())
                     continue
-                curve = placed_curve(shape, transform)
                 self._store_curves(product, curve, self._transform_of(product))
+
+    def _shape_placed_curve(
+        self, item_id: int, transform: bytes
+    ) -> CurveDrawing | None:
+        try:
+            shape = create_curve_item_shape(self.ifc_file.by_id(item_id))
+        except Exception:
+            return None
+        if not shape.edges:
+            return None
+        return placed_curve(shape, np.frombuffer(transform).reshape(4, 4))
 
     def _store_curves(
         self,

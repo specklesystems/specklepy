@@ -10,6 +10,7 @@ import math
 from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Any, cast
 
 import numpy as np
@@ -202,9 +203,13 @@ def _usable_runs(
     drawing share its lines by that number, and one of them can lose a line that
     another keeps."""
     verts = cast(Sequence[float], geometry.verts)
+    all_near = keeps_every_line(drawing_reach(geometry), placement)
     kept = []
     for n, run in enumerate(_connected_runs(geometry)):
         if _is_untrimmed_line(ifc_file, run[2]):
+            continue
+        if all_near:
+            kept.append((n, run))
             continue
         reason = _run_drop_reason(verts, run[0], placement)
         if reason == "size" and oversized is not None:
@@ -213,6 +218,28 @@ def _usable_runs(
             continue
         kept.append((n, run))
     return kept
+
+
+def drawing_reach(geometry: Triangulation | CurveDrawing) -> float:
+    """The largest coordinate of a drawing, infinite when one is not finite."""
+    verts = np.abs(np.array(geometry.verts, dtype=float))
+    if not np.isfinite(verts).all():
+        return math.inf
+    return float(verts.max(initial=0.0))
+
+
+def keeps_every_line(reach: float, placement: Sequence[float] | None) -> bool:
+    """Whether no line of a drawing with this reach can be too far away here. False
+    only means that each line has to be looked at."""
+    if placement is None:
+        return reach <= COORD_LIMIT_M
+    # Half the limit, so that rounding cannot make the two answers differ.
+    return all(
+        reach * sum(abs(placement[axis + column]) for column in (0, 4, 8))
+        + abs(placement[12 + axis])
+        <= COORD_LIMIT_M / 2
+        for axis in range(3)
+    )
 
 
 def _run_drop_reason(
@@ -279,8 +306,11 @@ def _curve_style_material(
     colour = _styled_curve_colour(item)
     if colour is None:
         colour = mapped_colours.get(curve_id)
-    if colour is None:
-        return None
+    return None if colour is None else _curve_material(colour)
+
+
+@lru_cache(maxsize=256)
+def _curve_material(colour: int) -> RenderMaterial:
     return RenderMaterial(
         applicationId=f"ifc-curve-style-{colour}",
         name=None,
@@ -302,11 +332,14 @@ def _styled_curve_colour(item: entity_instance) -> int | None:
     return None
 
 
-def mapped_curve_colours(product: entity_instance | None) -> dict[int, int | None]:
+def mapped_curve_colours(
+    product: entity_instance | None, ids_in_maps: dict[int, set[int]]
+) -> dict[int, int | None]:
     """Colour of each curve that this product draws through a styled IfcMappedItem.
 
     Another product that shares the map can style the same curve differently. A
-    curve that this product draws in two colours has None.
+    curve that this product draws in two colours has None. ``ids_in_maps`` keeps a
+    shared map from being walked again for each product.
     """
     representation = getattr(product, "Representation", None)
     if product is None or representation is None:
@@ -314,28 +347,37 @@ def mapped_curve_colours(product: entity_instance | None) -> dict[int, int | Non
     colours: dict[int, int | None] = {}
     for shape in representation.Representations or ():
         try:
-            _add_mapped_colours(shape, colours)
+            _add_mapped_colours(shape, colours, ids_in_maps)
         except Exception:
             logger.warning("Unreadable colours in product #%d", product.id())
     return colours
 
 
-def _add_mapped_colours(shape: entity_instance, colours: dict[int, int | None]) -> None:
+def _add_mapped_colours(
+    shape: entity_instance,
+    colours: dict[int, int | None],
+    ids_in_maps: dict[int, set[int]],
+) -> None:
     for mapped in shape.Items or ():
         if not mapped.is_a("IfcMappedItem"):
             continue
         colour = _styled_curve_colour(mapped)
         if colour is None:
             continue
-        for item_id in _mapped_item_ids(mapped):
+        source = mapped_representation(mapped)
+        if source is None:
+            continue
+        if source.id() not in ids_in_maps:
+            ids_in_maps[source.id()] = _item_ids_in(source)
+        for item_id in ids_in_maps[source.id()]:
             known = colours.setdefault(item_id, colour)
             if known != colour:
                 colours[item_id] = None
 
 
-def _mapped_item_ids(mapped: entity_instance) -> set[int]:
+def _item_ids_in(source: entity_instance) -> set[int]:
     found: set[int] = set()
-    pending = [mapped]
+    pending = list(source.Items or ())
     while pending:
         item = pending.pop()
         if item.id() in found:

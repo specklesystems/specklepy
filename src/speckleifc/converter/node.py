@@ -18,7 +18,9 @@ from speckleifc.converter.geometry import (
     CurveDrawing,
     curve_ids,
     curves_to_speckle,
+    drawing_reach,
     geometry_to_speckle,
+    keeps_every_line,
     mapped_curve_colours,
 )
 from speckleifc.converter.grid import label_grid_lines
@@ -88,8 +90,11 @@ class DefinitionManager:
         self._materials = materials
         self._definitions_by_geometry: dict[str, list[BundleDefinition]] = {}
         self._definitions_by_content: dict[bytes, list[BundleDefinition]] = {}
+        self._drawings: dict[str, tuple[float, list[int]]] = {}
+        """geometry id → reach and curve ids"""
         self.empty_meshes_skipped = 0
         self.oversized_curves_skipped = 0
+        self._ids_in_maps: dict[int, set[int]] = {}
         self._mapped_colours: tuple[int, dict[int, int | None]] = (0, {})
 
     def definitions_for(self, geometry: Triangulation) -> list[BundleDefinition]:
@@ -124,7 +129,14 @@ class DefinitionManager:
         if is_grid:
             # two grids can share a drawing, and each has its own names for the lines
             key = f"{key}_{product.id()}"
+        colours = self._mapped_colours_of(product)
         cache_key = f"crv:{key}:{product.id()}"
+        if not is_grid:
+            reach, drawn = self._drawing(geometry)
+            if keeps_every_line(reach, placement):
+                # Only the colours can still differ between the products that share it.
+                shades = [colours.get(curve) for curve in drawn] if colours else []
+                cache_key = f"crv:{key}:shared:{shades if any(shades) else ''}"
         cached = self._definitions_by_geometry.get(cache_key)
         if cached is not None:
             return cached
@@ -134,7 +146,7 @@ class DefinitionManager:
             geometry,
             key,
             ifc_file,
-            self._mapped_colours_of(product),
+            colours,
             placement,
             oversized,
         )
@@ -150,10 +162,22 @@ class DefinitionManager:
         self._definitions_by_geometry[cache_key] = definitions
         return definitions
 
+    def _drawing(
+        self, geometry: Triangulation | CurveDrawing
+    ) -> tuple[float, list[int]]:
+        key = cast(str, geometry.id)
+        if key not in self._drawings:
+            drawn = sorted(set(geometry.edges_item_ids))
+            self._drawings[key] = (drawing_reach(geometry), drawn)
+        return self._drawings[key]
+
     def _mapped_colours_of(self, product: entity_instance) -> dict[int, int | None]:
         """Kept for the last product, whose curves can come one at a time."""
         if self._mapped_colours[0] != product.id():
-            self._mapped_colours = (product.id(), mapped_curve_colours(product))
+            self._mapped_colours = (
+                product.id(),
+                mapped_curve_colours(product, self._ids_in_maps),
+            )
         return self._mapped_colours[1]
 
     def point_definitions_for(

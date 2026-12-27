@@ -1010,6 +1010,47 @@ def test_products_that_share_a_drawing_share_its_line(model):
     assert definitions.fetchall() == [(1,)]
 
 
+@pytest.mark.parametrize("beside", ["nothing", "circle"])
+def test_products_that_share_a_drawing_build_its_lines_once(model, beside, monkeypatch):
+    built = []
+
+    def count(**kwargs):
+        built.append(kwargs["applicationId"])
+        return Polyline(**kwargs)
+
+    monkeypatch.setattr("speckleifc.converter.geometry.Polyline", count)
+    items = [model.polyline((0, i, 0), (1000, i, 0)) for i in range(3)]
+    if beside == "circle":
+        items.append(model.circle())
+    source = _map_of(model, items)
+    products = [_product_of_map(model, source) for _ in range(5)]
+    model.run()
+
+    assert len(built) == len(items)
+    assert [len(_polylines(model, p.GlobalId)) for p in products] == [len(items)] * 5
+
+
+def test_a_shared_drawing_loses_a_line_only_where_it_is_too_far(model):
+    source = _map_of(
+        model,
+        [
+            model.polyline((0, 0, 0), (1000, 0, 0)),
+            model.polyline((6e10, 0, 0), (6e10, 1000, 0)),
+        ],
+    )
+    near, far, again = (_product_of_map(model, source) for _ in range(3))
+    far.ObjectPlacement = model.f.create_entity(
+        "IfcLocalPlacement",
+        RelativePlacement=model.f.create_entity(
+            "IfcAxis2Placement3D", Location=model.point(5e10, 0, 0)
+        ),
+    )
+    model.run()
+
+    shown = [len(_polylines(model, p.GlobalId)) for p in (near, far, again)]
+    assert shown == [2, 1, 2]
+
+
 def test_a_line_left_out_for_one_product_moves_no_line_of_another(model):
     source = _map_of(
         model,
