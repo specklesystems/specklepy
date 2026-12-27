@@ -155,7 +155,8 @@ class ImportJob:
     def _pre_process_geometry(self) -> None:
         context_ids: list[int] | None = None
         iterator = create_geometry_iterator(self.ifc_file)
-        if not iterator.initialize():
+        found_3d = iterator.initialize()
+        if not found_3d:
             # The default context-first selection came up empty. Before declaring the
             # file empty, retry with the contexts the 3D representations actually
             # reference (ENG-9524: exporters that put Body representations in a Plan
@@ -168,41 +169,42 @@ class ImportJob:
                     context_ids,
                 )
                 iterator = create_geometry_iterator(self.ifc_file, context_ids)
-            if not context_ids or not iterator.initialize():
-                raise SpeckleException("Failed to find any geometry in file")
+                found_3d = iterator.initialize()
 
         self.progress.report("Converting geometries", None)
 
         with_mesh: set[int] = set()
-        while True:
-            shape = cast(TriangulationElement, iterator.get())
-            self.geometries_count += 1
-            step_id = cast(int, shape.id)
-            try:
-                definitions = self._definitions.definitions_for(
-                    cast(Triangulation, shape.geometry)
-                )
-                if definitions:
-                    with_mesh.add(step_id)
-                    matrix = shape.transformation.matrix
-                    self._placements[step_id] = (transposed(matrix), definitions)
-            except Exception as ex:
-                raise SpeckleException(
-                    f"Failed to convert geometry with id: {step_id}"
-                ) from ex
+        if found_3d:
+            while True:
+                shape = cast(TriangulationElement, iterator.get())
+                self.geometries_count += 1
+                step_id = cast(int, shape.id)
+                try:
+                    definitions = self._definitions.definitions_for(
+                        cast(Triangulation, shape.geometry)
+                    )
+                    if definitions:
+                        with_mesh.add(step_id)
+                        matrix = shape.transformation.matrix
+                        self._placements[step_id] = (transposed(matrix), definitions)
+                except Exception as ex:
+                    raise SpeckleException(
+                        f"Failed to convert geometry with id: {step_id}"
+                    ) from ex
 
-            if self.progress.should_report_progress():
-                self.progress.report(
-                    f"Converted {self.geometries_count:,} geometries", None
-                )
-            if not iterator.next():
-                break
+                if self.progress.should_report_progress():
+                    self.progress.report(
+                        f"Converted {self.geometries_count:,} geometries", None
+                    )
+                if not iterator.next():
+                    break
 
-        self._pre_process_curves(with_mesh, context_ids)
+        # ENG-12367: a file of lines has no 3D iterator yield.
+        self._pre_process_curves(with_mesh)
+        if not found_3d and not self._placements:
+            raise SpeckleException("Failed to find any geometry in file")
 
-    def _pre_process_curves(
-        self, with_mesh: set[int], context_ids: list[int] | None
-    ) -> None:
+    def _pre_process_curves(self, with_mesh: set[int]) -> None:
         # ENG-11487: curves only for products with no solid representation, as a
         # product with a Body would also yield its Axis/FootPrint here. A faceless
         # 3D yield is not a Body: a drawing that holds a circle is yielded that way
@@ -220,7 +222,9 @@ class ImportJob:
         if not products:
             return
         yielded: set[int] = set()
-        iterator = create_curve_iterator(self.ifc_file, products, context_ids)
+        # 3D retry context ids name solid contexts. A Plan drawing is outside
+        # that set, and the curve iterator would then find nothing (ENG-12367).
+        iterator = create_curve_iterator(self.ifc_file, products, None)
         if iterator.initialize():
             while True:
                 shape = cast(TriangulationElement, iterator.get())

@@ -473,6 +473,50 @@ def test_a_mapped_untrimmed_line_is_left_out(model):
     assert _polylines(model, product.GlobalId) == []
 
 
+def test_a_file_that_holds_only_lines_imports(tmp_path):
+    model = _Model(tmp_path, fixture=False)
+    drawing = _curve_set(model, [model.polyline((0, 0, 0), (2000, 0, 0))])
+    product = model.product("IfcBuildingElementProxy", [drawing])
+    model.run()
+
+    assert len(_polylines(model, product.GlobalId)) == 1
+
+
+def test_a_plan_lines_only_file_imports_when_model_is_empty(tmp_path):
+    model = _Model(tmp_path, fixture=False)
+    plan_origin = model.f.create_entity("IfcCartesianPoint", Coordinates=(0.0, 0.0))
+    plan = model.f.create_entity(
+        "IfcGeometricRepresentationContext",
+        ContextType="Plan",
+        CoordinateSpaceDimension=2,
+        Precision=1e-5,
+        WorldCoordinateSystem=model.f.create_entity(
+            "IfcAxis2Placement2D", Location=plan_origin
+        ),
+    )
+    project = model.f.by_type("IfcProject")[0]
+    project.RepresentationContexts = [*project.RepresentationContexts, plan]
+    drawing = model.f.create_entity(
+        "IfcShapeRepresentation",
+        ContextOfItems=plan,
+        RepresentationIdentifier="FootPrint",
+        RepresentationType="Curve2D",
+        Items=[
+            model.f.create_entity(
+                "IfcPolyline",
+                Points=[
+                    model.f.create_entity("IfcCartesianPoint", Coordinates=(0.0, 0.0)),
+                    model.f.create_entity("IfcCartesianPoint", Coordinates=(2.0, 0.0)),
+                ],
+            )
+        ],
+    )
+    product = model.product("IfcBuildingElementProxy", [drawing])
+    model.run()
+
+    assert len(_polylines(model, product.GlobalId)) == 1
+
+
 def test_a_grid_whose_only_axis_is_a_circle_keeps_its_name(model):
     circle = model.circle(2000)
     drawing = _curve_set(model, [circle])
