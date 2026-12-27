@@ -8,7 +8,7 @@ from typing import cast
 from ifcopenshell.entity_instance import entity_instance
 
 from speckleifc.converter.grid import extract_grid_axes
-from speckleifc.property_extraction import extract_properties
+from speckleifc.property_extraction import ExportHints, extract_properties
 from specklepy.bundle.builder import BundleBuilder, BundleDefinition, BundleObject
 
 DATA_OBJECT_SPECKLE_TYPE = "Objects.Data.DataObject"
@@ -24,11 +24,12 @@ def convert_object(
     *,
     storey_name: str | None = None,
     placement: Placement | None = None,
+    hints: ExportHints | None = None,
 ) -> BundleObject:
     guid = cast(str, element.GlobalId)
     obj = builder.get_or_add_object(guid)
 
-    properties = extract_properties(element, property_units=True)
+    properties = extract_properties(element, property_units=True, hints=hints)
     if storey_name and not element.is_a("IfcBuildingStorey"):
         properties["Building Storey"] = storey_name
     if element.is_a("IfcGrid"):

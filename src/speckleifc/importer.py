@@ -49,6 +49,7 @@ from speckleifc.ifc_geometry_processing import (
 )
 from speckleifc.ifc_openshell_helpers import cut_decomposition_loops, get_children
 from speckleifc.progress import ProgressReporter
+from speckleifc.property_extraction import ExportHints
 from specklepy.bundle.builder import (
     BundleBuilder,
     BundleContainer,
@@ -88,6 +89,7 @@ class ImportJob:
         self._levels = LevelManager(self.builder)
         self._systems = SystemManager(self.builder)
         self._groups = GroupManager(self.builder)
+        self._hints = ExportHints()
 
         self._placements: dict[int, Placement] = {}
         """step id → placement, filled by the geometry pre-pass"""
@@ -153,6 +155,7 @@ class ImportJob:
         relation.emit_space_boundaries(self.ifc_file, self.builder)
         emit_source_unit(self.ifc_file, self.builder)
         emit_georeferencing(self.ifc_file, self.builder)
+        self._hints.write_value_types(self.builder)
 
         keys = [SceneViewKey.rel(Rel.ON_LEVEL)] if self._levels.has_levels else []
         self.builder.scene_view(
@@ -490,6 +493,7 @@ class ImportJob:
             name,
             storey_name=self._current_storey_name,
             placement=placement,
+            hints=self._hints,
         )
 
     @staticmethod
