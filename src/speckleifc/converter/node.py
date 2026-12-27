@@ -159,6 +159,7 @@ class SystemManager:
     def __init__(self, builder: BundleBuilder) -> None:
         self._builder = builder
         self.systems_of: defaultdict[int, set[int]] = defaultdict(set)
+        self._stored_source: set[str] = set()
 
     def extract(self, ifc_file: file) -> None:
         for rel in ifc_file.by_type("IfcRelAssignsToGroup"):
@@ -178,6 +179,7 @@ class SystemManager:
             system = self._builder.get_or_add_semantic_container(
                 guid, display, None, MEP_SYSTEM_SUBTYPE
             )
+            self._store_source(group, guid, system.k)
             for member in rel.RelatedObjects or []:
                 member_id = getattr(member, "GlobalId", None)
                 if not member_id:
@@ -193,6 +195,20 @@ class SystemManager:
                 if system.k not in self.systems_of[obj.k]:
                     self.systems_of[obj.k].add(system.k)
                     obj.add_to_system(system)
+
+    def _store_source(
+        self, group: entity_instance, guid: str, container_id: int
+    ) -> None:
+        if guid in self._stored_source:
+            return
+        self._stored_source.add(guid)
+        prefix = f"ifc.system.{container_id}"
+        if group.Name:
+            self._builder.add_model_property(f"{prefix}.name", group.Name)
+        self._builder.add_model_property(f"{prefix}.class", group.is_a())
+        predefined = getattr(group, "PredefinedType", None)
+        if predefined:
+            self._builder.add_model_property(f"{prefix}.predefinedType", predefined)
 
 
 class GroupManager:
