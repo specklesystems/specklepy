@@ -1,9 +1,12 @@
 import logging
 import multiprocessing
+from typing import cast
 
+import ifcopenshell.geom
 from ifcopenshell import SchemaError, file, ifcopenshell_wrapper, open, sqlite
 from ifcopenshell.entity_instance import entity_instance
 from ifcopenshell.geom import iterator, settings
+from ifcopenshell.ifcopenshell_wrapper import TriangulationElement
 
 from specklepy.logging.exceptions import SpeckleException
 
@@ -153,4 +156,45 @@ def create_curve_iterator(
         multiprocessing.cpu_count(),
         include=products,
         geometry_library=GEOMETRY_LIBRARY,  # type: ignore
+    )
+
+
+def product_has_solid_representation(product: entity_instance) -> bool:
+    """True when a representation is a solid, including a mapped solid source.
+
+    Axis and FootPrint of such a product stay hidden even when the Body fails
+    to convert (ENG-12412).
+    """
+    representation = getattr(product, "Representation", None)
+    if representation is None:
+        return False
+    return any(
+        _representation_is_solid(rep) for rep in representation.Representations or ()
+    )
+
+
+def _representation_is_solid(representation: entity_instance) -> bool:
+    rtype = (representation.RepresentationType or "").lower()
+    if rtype == "mappedrepresentation":
+        for item in representation.Items or ():
+            if not item.is_a("IfcMappedItem"):
+                continue
+            source = item.MappingSource
+            mapped = getattr(source, "MappedRepresentation", None) if source else None
+            if mapped is not None and _representation_is_solid(mapped):
+                return True
+        return False
+    return rtype in _3D_REPRESENTATION_TYPES
+
+
+def create_curve_shape(product: entity_instance) -> TriangulationElement:
+    """Default mesher shape for a curve product the CURVES iterator refuses.
+
+    A full IfcCircle is one such product (ENG-12412). Weld vertices so
+    ``curves_to_speckle`` can join the edges.
+    """
+    ifc_settings = _create_iterator_settings()
+    ifc_settings.set("weld-vertices", True)
+    return cast(
+        TriangulationElement, ifcopenshell.geom.create_shape(ifc_settings, product)
     )

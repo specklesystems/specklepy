@@ -86,6 +86,7 @@ class DefinitionManager:
         self._definitions_by_geometry: dict[str, list[BundleDefinition]] = {}
         self._definitions_by_content: dict[bytes, list[BundleDefinition]] = {}
         self.empty_meshes_skipped = 0
+        self.oversized_curves_skipped = 0
 
     def definitions_for(self, geometry: Triangulation) -> list[BundleDefinition]:
         geometry_id = cast(str, geometry.id)
@@ -108,7 +109,11 @@ class DefinitionManager:
         return definitions
 
     def curve_definitions_for(
-        self, geometry: Triangulation, grid: entity_instance | None = None
+        self,
+        geometry: Triangulation,
+        grid: entity_instance | None = None,
+        ifc_file: file | None = None,
+        placement: list[float] | None = None,
     ) -> list[BundleDefinition]:
         key = cast(str, geometry.id)
         if grid is not None:
@@ -118,11 +123,15 @@ class DefinitionManager:
         if cached is not None:
             return cached
 
-        curves = curves_to_speckle(geometry, key)
+        oversized = [0]
+        curves = curves_to_speckle(geometry, key, ifc_file, placement, oversized)
+        self.oversized_curves_skipped += oversized[0]
         labels: dict[str, str] = {}
         if grid is not None:
             keys = [cast(str, line.applicationId) for line, _ in curves]
-            lines = dict(zip(keys, curve_ids(geometry), strict=True))
+            lines = dict(
+                zip(keys, curve_ids(geometry, ifc_file, placement), strict=True)
+            )
             labels = label_grid_lines(grid, lines)
         definitions = self._add_definitions(curves, labels)
         self._definitions_by_geometry[f"crv:{key}"] = definitions

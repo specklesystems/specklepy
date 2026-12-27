@@ -4,10 +4,13 @@ material."""
 
 from __future__ import annotations
 
+import math
 from collections import defaultdict
 from collections.abc import Sequence
 from typing import Any, cast
 
+from ifcopenshell import file
+from ifcopenshell.entity_instance import entity_instance
 from ifcopenshell.ifcopenshell_wrapper import (
     Triangulation,
     colour,
@@ -16,6 +19,10 @@ from ifcopenshell.ifcopenshell_wrapper import (
 
 from specklepy.objects.geometry import Mesh, Polyline
 from specklepy.objects.other import RenderMaterial
+
+# Larger than the earth, so no place on it. Grid eastings that prefix the zone
+# number reach about 60,500,000 m, so the limit sits above that.
+_CURVE_COORD_LIMIT_M = 1e8
 
 
 def geometry_to_speckle(geometry: Triangulation) -> list[tuple[Mesh, RenderMaterial]]:
@@ -88,7 +95,11 @@ def geometry_to_speckle(geometry: Triangulation) -> list[tuple[Mesh, RenderMater
 
 
 def curves_to_speckle(
-    geometry: Triangulation, key: str | None = None
+    geometry: Triangulation,
+    key: str | None = None,
+    ifc_file: file | None = None,
+    placement: Sequence[float] | None = None,
+    oversized: list[int] | None = None,
 ) -> list[tuple[Polyline, RenderMaterial]]:
     """Join a curve triangulation's edges into polylines, one per connected run of
     same-style edges, paired with their material.
@@ -100,16 +111,22 @@ def curves_to_speckle(
 
     key = key or cast(str, geometry.id)
     result = []
-    for n, (indices, material_id, _) in enumerate(_connected_runs(geometry)):
+    for n, (indices, material_id, _) in enumerate(
+        _usable_runs(geometry, ifc_file, placement, oversized)
+    ):
         value = [verts[v * 3 + axis] for v in indices for axis in range(3)]
         polyline = Polyline(value=value, units="m", applicationId=f"{key}_crv{n}")
         result.append((polyline, _material_to_speckle(materials[material_id])))
     return result
 
 
-def curve_ids(geometry: Triangulation) -> list[int]:
+def curve_ids(
+    geometry: Triangulation,
+    ifc_file: file | None = None,
+    placement: Sequence[float] | None = None,
+) -> list[int]:
     """The step id of the curve behind each polyline of ``curves_to_speckle``."""
-    return [curve_id for _, _, curve_id in _connected_runs(geometry)]
+    return [curve_id for _, _, curve_id in _usable_runs(geometry, ifc_file, placement)]
 
 
 def _connected_runs(geometry: Triangulation) -> list[tuple[list[int], int, int]]:
@@ -128,6 +145,74 @@ def _connected_runs(geometry: Triangulation) -> list[tuple[list[int], int, int]]
         else:
             runs.append(([start, end], material_id, item_ids[i]))
     return runs
+
+
+def _usable_runs(
+    geometry: Triangulation,
+    ifc_file: file | None,
+    placement: Sequence[float] | None = None,
+    oversized: list[int] | None = None,
+) -> list[tuple[list[int], int, int]]:
+    verts = cast(Sequence[float], geometry.verts)
+    kept = []
+    for run in _connected_runs(geometry):
+        # ENG-12412: an IfcLine with no trim is endless; drop it by kind first.
+        if _is_untrimmed_line(ifc_file, run[2]):
+            continue
+        reason = _run_drop_reason(verts, run[0], placement)
+        if reason == "size" and oversized is not None:
+            oversized[0] += 1
+        if reason is not None:
+            continue
+        kept.append(run)
+    return kept
+
+
+def _run_drop_reason(
+    verts: Sequence[float],
+    indices: list[int],
+    placement: Sequence[float] | None,
+) -> str | None:
+    oversized = False
+    for vertex in indices:
+        local = (
+            verts[vertex * 3],
+            verts[vertex * 3 + 1],
+            verts[vertex * 3 + 2],
+        )
+        for axis in range(3):
+            coord = _placed_coord(local, placement, axis)
+            if not math.isfinite(coord):
+                return "infinite"
+            if abs(coord) > _CURVE_COORD_LIMIT_M:
+                oversized = True
+    return "size" if oversized else None
+
+
+def _placed_coord(
+    local: tuple[float, float, float],
+    placement: Sequence[float] | None,
+    axis: int,
+) -> float:
+    if placement is None:
+        return local[axis]
+    # ifcopenshell hands the placement column-major
+    return (
+        placement[axis] * local[0]
+        + placement[4 + axis] * local[1]
+        + placement[8 + axis] * local[2]
+        + placement[12 + axis]
+    )
+
+
+def _is_untrimmed_line(ifc_file: file | None, curve_id: int) -> bool:
+    if ifc_file is None or curve_id <= 0:
+        return False
+    try:
+        item = ifc_file.by_id(curve_id)
+    except RuntimeError:
+        return False
+    return isinstance(item, entity_instance) and item.is_a("IfcLine")
 
 
 def _material_to_speckle(material: style) -> RenderMaterial:

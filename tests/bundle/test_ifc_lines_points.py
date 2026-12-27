@@ -6,6 +6,7 @@ import signal
 from pathlib import Path
 
 import duckdb
+import numpy as np
 import pytest
 
 api = pytest.importorskip("ifcopenshell.api")
@@ -218,3 +219,284 @@ def test_each_curve_representation_of_a_product_is_shown(model):
 
     assert job.curve_geometries_count == 3
     assert len(_polylines(model, product.GlobalId)) == 3
+
+
+def _curve_set(model: _Model, items: list):
+    return model.representation(
+        "FootPrint",
+        "GeometricCurveSet",
+        [model.f.create_entity("IfcGeometricCurveSet", Elements=items)],
+    )
+
+
+def test_ordinary_lines_arrive_beside_a_full_circle(model):
+    drawing = _curve_set(
+        model,
+        [
+            model.polyline((0, 0, 0), (2000, 0, 0)),
+            model.polyline((0, 1000, 0), (2000, 1000, 0)),
+            model.circle(),
+        ],
+    )
+    product = model.product("IfcBuildingElementProxy", [drawing])
+    model.run()
+
+    lines = _polylines(model, product.GlobalId)
+    assert len(lines) == 3
+    lengths = sorted(
+        max(line.value[0::3])
+        - min(line.value[0::3])
+        + max(line.value[1::3])
+        - min(line.value[1::3])
+        for line in lines
+    )
+    assert lengths[0] == pytest.approx(2.0)
+    assert lengths[1] == pytest.approx(2.0)
+
+
+def test_ordinary_lines_arrive_beside_an_untrimmed_line(model):
+    drawing = _curve_set(
+        model,
+        [
+            model.polyline((0, 0, 0), (2000, 0, 0)),
+            model.polyline((0, 1000, 0), (2000, 1000, 0)),
+            model.untrimmed_line(),
+        ],
+    )
+    product = model.product("IfcBuildingElementProxy", [drawing])
+    model.run()
+
+    lines = _polylines(model, product.GlobalId)
+    assert len(lines) == 2
+    for line in lines:
+        assert max(abs(v) for v in line.value) < 10
+
+
+def test_a_full_circle_alone_is_shown(model):
+    product = model.product(
+        "IfcBuildingElementProxy", [_curve_set(model, [model.circle()])]
+    )
+    model.run()
+
+    assert len(_polylines(model, product.GlobalId)) == 1
+
+
+def test_a_lone_untrimmed_line_is_left_out(model):
+    product = model.product(
+        "IfcBuildingElementProxy", [_curve_set(model, [model.untrimmed_line()])]
+    )
+    model.run()
+
+    assert _polylines(model, product.GlobalId) == []
+
+
+def test_a_grid_keeps_axis_names_when_one_axis_is_a_circle(model):
+    one = model.polyline((0, 0, 0), (0, 9000, 0))
+    two = model.polyline((3000, 0, 0), (3000, 9000, 0))
+    circle = model.circle(2000)
+    drawing = _curve_set(model, [one, two, circle])
+    grid = api.run("root.create_entity", model.f, ifc_class="IfcGrid")
+    api.run("geometry.edit_object_placement", model.f, product=grid, matrix=None)
+    grid.UAxes = [
+        model.f.create_entity(
+            "IfcGridAxis", AxisTag="1.1", AxisCurve=one, SameSense=True
+        ),
+        model.f.create_entity(
+            "IfcGridAxis", AxisTag="2", AxisCurve=two, SameSense=True
+        ),
+    ]
+    grid.VAxes = [
+        model.f.create_entity(
+            "IfcGridAxis", AxisTag="C", AxisCurve=circle, SameSense=True
+        )
+    ]
+    grid.Representation = model.f.create_entity(
+        "IfcProductDefinitionShape", Representations=[drawing]
+    )
+    api.run(
+        "spatial.assign_container",
+        model.f,
+        products=[grid],
+        relating_structure=model.container,
+    )
+    model.run()
+
+    labels = [name for _kind, _content, name in model.displayed(grid.GlobalId)]
+    assert labels == [
+        "Grid axis 1 of U (" + labels[0].split("(")[1],
+        "Grid axis 2 of U (" + labels[1].split("(")[1],
+        "Grid axis 1 of V (" + labels[2].split("(")[1],
+    ]
+    assert labels[0].endswith(" - 1.1")
+    assert labels[1].endswith(" - 2")
+    assert labels[2].endswith(" - C")
+
+
+def test_a_meshed_wall_still_hides_axis_and_footprint(model):
+    cube = model.f.by_guid(CUBE_GUID)
+    body = cube.Representation.Representations[0]
+    axis = model.representation(
+        "Axis", "Curve2D", [model.polyline((0, 0, 0), (0, 0, 3000))]
+    )
+    foot = model.representation(
+        "FootPrint", "Curve2D", [model.polyline((0, 0, 0), (1000, 0, 0))]
+    )
+    wall = model.product("IfcWall", [body, axis, foot])
+    model.run()
+
+    kinds = [kind for kind, _content, _name in model.displayed(wall.GlobalId)]
+    assert kinds == ["mesh"]
+
+
+def test_a_wall_whose_body_fails_still_hides_axis_and_footprint(model):
+    empty_body = model.representation("Body", "SweptSolid", [])
+    axis = model.representation(
+        "Axis", "Curve2D", [model.polyline((0, 0, 0), (0, 0, 3000))]
+    )
+    foot = model.representation(
+        "FootPrint", "Curve2D", [model.polyline((0, 0, 0), (1000, 0, 0))]
+    )
+    wall = model.product("IfcWall", [empty_body, axis, foot])
+    model.run()
+
+    assert model.displayed(wall.GlobalId) == []
+
+
+def test_a_trimmed_line_still_arrives(model):
+    direction = model.f.create_entity(
+        "IfcVector",
+        Orientation=model.f.create_entity(
+            "IfcDirection", DirectionRatios=(1.0, 0.0, 0.0)
+        ),
+        Magnitude=1.0,
+    )
+    basis = model.f.create_entity(
+        "IfcLine", Pnt=model.point(0.0, 0.0, 0.0), Dir=direction
+    )
+    trimmed = model.f.create_entity(
+        "IfcTrimmedCurve",
+        BasisCurve=basis,
+        Trim1=[model.point(0.0, 0.0, 0.0)],
+        Trim2=[model.point(2000.0, 0.0, 0.0)],
+        SenseAgreement=True,
+        MasterRepresentation="CARTESIAN",
+    )
+    product = model.product("IfcBuildingElementProxy", [_curve_set(model, [trimmed])])
+    model.run()
+
+    lines = _polylines(model, product.GlobalId)
+    assert len(lines) == 1
+    assert max(abs(v) for v in lines[0].value) < 10
+
+
+def test_a_line_at_six_million_metres_is_kept(model):
+    drawing = _curve_set(
+        model,
+        [model.polyline((6_000_000_000, 0, 0), (6_000_002_000, 0, 0))],
+    )
+    product = model.product("IfcBuildingElementProxy", [drawing])
+    model.run()
+
+    lines = _polylines(model, product.GlobalId)
+    assert len(lines) == 1
+    assert max(lines[0].value[0::3]) == pytest.approx(6_000_002.0)
+
+
+def test_a_line_at_sixty_million_metres_is_kept(model):
+    drawing = _curve_set(
+        model,
+        [model.polyline((60_500_000_000, 0, 0), (60_500_002_000, 0, 0))],
+    )
+    product = model.product("IfcBuildingElementProxy", [drawing])
+    model.run()
+
+    lines = _polylines(model, product.GlobalId)
+    assert len(lines) == 1
+    assert max(lines[0].value[0::3]) == pytest.approx(60_500_002.0)
+
+
+def test_a_line_beyond_a_hundred_thousand_kilometres_is_left_out(model, caplog):
+    drawing = _curve_set(
+        model,
+        [model.polyline((200_000_000_000, 0, 0), (200_000_002_000, 0, 0))],
+    )
+    product = model.product("IfcBuildingElementProxy", [drawing])
+    with caplog.at_level("WARNING"):
+        model.run()
+
+    assert _polylines(model, product.GlobalId) == []
+    assert "Left out 1 line" in caplog.text
+
+
+def test_a_placed_line_beyond_a_hundred_thousand_kilometres_is_left_out(model, caplog):
+    drawing = _curve_set(model, [model.polyline((0, 0, 0), (2000, 0, 0))])
+    product = model.product("IfcBuildingElementProxy", [drawing])
+    matrix = np.eye(4)
+    matrix[0, 3] = 200_000_000.0
+    api.run(
+        "geometry.edit_object_placement",
+        model.f,
+        product=product,
+        matrix=matrix,
+    )
+    with caplog.at_level("WARNING"):
+        model.run()
+
+    assert _polylines(model, product.GlobalId) == []
+    assert "Left out 1 line" in caplog.text
+
+
+def test_a_mapped_untrimmed_line_is_left_out(model):
+    line = model.untrimmed_line()
+    mapped_rep = model.representation("FootPrint", "Curve2D", [line])
+    origin = model.f.create_entity(
+        "IfcAxis2Placement3D", Location=model.point(0.0, 0.0, 0.0)
+    )
+    mapped = model.f.create_entity(
+        "IfcMappedItem",
+        MappingSource=model.f.create_entity(
+            "IfcRepresentationMap",
+            MappingOrigin=origin,
+            MappedRepresentation=mapped_rep,
+        ),
+        MappingTarget=model.f.create_entity(
+            "IfcCartesianTransformationOperator3D",
+            LocalOrigin=model.point(0.0, 0.0, 0.0),
+        ),
+    )
+    product = model.product(
+        "IfcBuildingElementProxy",
+        [model.representation("Body", "MappedRepresentation", [mapped])],
+    )
+    model.run()
+
+    assert _polylines(model, product.GlobalId) == []
+
+
+def test_a_grid_whose_only_axis_is_a_circle_keeps_its_name(model):
+    circle = model.circle(2000)
+    drawing = _curve_set(model, [circle])
+    grid = api.run("root.create_entity", model.f, ifc_class="IfcGrid")
+    api.run("geometry.edit_object_placement", model.f, product=grid, matrix=None)
+    grid.UAxes = []
+    grid.VAxes = [
+        model.f.create_entity(
+            "IfcGridAxis", AxisTag="C", AxisCurve=circle, SameSense=True
+        )
+    ]
+    grid.WAxes = []
+    grid.Representation = model.f.create_entity(
+        "IfcProductDefinitionShape", Representations=[drawing]
+    )
+    api.run(
+        "spatial.assign_container",
+        model.f,
+        products=[grid],
+        relating_structure=model.container,
+    )
+    model.run()
+
+    labels = [name for _kind, _content, name in model.displayed(grid.GlobalId)]
+    assert len(labels) == 1
+    assert labels[0].startswith("Grid axis 1 of V (")
+    assert labels[0].endswith(" - C")

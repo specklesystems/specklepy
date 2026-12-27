@@ -34,7 +34,9 @@ from speckleifc.converter.object import Placement, convert_object, product_paren
 from speckleifc.ifc_geometry_processing import (
     contexts_for_3d_representations,
     create_curve_iterator,
+    create_curve_shape,
     create_geometry_iterator,
+    product_has_solid_representation,
 )
 from speckleifc.ifc_openshell_helpers import cut_decomposition_loops, get_children
 from speckleifc.progress import ProgressReporter
@@ -171,17 +173,17 @@ class ImportJob:
 
         self.progress.report("Converting geometries", None)
 
-        with_body: set[int] = set()
+        with_mesh: set[int] = set()
         while True:
             shape = cast(TriangulationElement, iterator.get())
             self.geometries_count += 1
             step_id = cast(int, shape.id)
-            with_body.add(step_id)
             try:
                 definitions = self._definitions.definitions_for(
                     cast(Triangulation, shape.geometry)
                 )
                 if definitions:
+                    with_mesh.add(step_id)
                     matrix = shape.transformation.matrix
                     self._placements[step_id] = (transposed(matrix), definitions)
             except Exception as ex:
@@ -196,48 +198,67 @@ class ImportJob:
             if not iterator.next():
                 break
 
-        self._pre_process_curves(with_body, context_ids)
+        self._pre_process_curves(with_mesh, context_ids)
 
     def _pre_process_curves(
-        self, with_body: set[int], context_ids: list[int] | None
+        self, with_mesh: set[int], context_ids: list[int] | None
     ) -> None:
-        # ENG-11487: curves only for products with no 3D representation, as a product
-        # with a body would also yield its Axis/FootPrint here. Annotations are
-        # drafting content rather than model geometry.
+        # ENG-11487: curves only for products with no solid representation, as a
+        # product with a Body would also yield its Axis/FootPrint here. A faceless
+        # 3D yield is not a Body: a drawing that holds a circle is yielded that way
+        # (ENG-12412). Annotations are drafting content rather than model geometry.
         products = [
             product
             for product in self.ifc_file.by_type("IfcProduct")
             if product.Representation is not None
             and product.GlobalId is not None
-            and product.id() not in with_body
+            and product.id() not in with_mesh
+            and not product_has_solid_representation(product)
             and not product.is_a("IfcFeatureElement")
             and not product.is_a("IfcAnnotation")
         ]
         if not products:
             return
+        yielded: set[int] = set()
         iterator = create_curve_iterator(self.ifc_file, products, context_ids)
-        if not iterator.initialize():
-            return
-
-        while True:
-            shape = cast(TriangulationElement, iterator.get())
-            self.curve_geometries_count += 1
-            step_id = cast(int, shape.id)
-            product = self.ifc_file.by_id(step_id)
+        if iterator.initialize():
+            while True:
+                shape = cast(TriangulationElement, iterator.get())
+                yielded.add(cast(int, shape.id))
+                self._store_curve_shape(shape)
+                if not iterator.next():
+                    break
+        for product in products:
+            if product.id() in yielded or product.id() in self._placements:
+                continue
             try:
-                definitions = self._definitions.curve_definitions_for(
-                    cast(Triangulation, shape.geometry),
-                    product if product.is_a("IfcGrid") else None,
-                )
-                if definitions:
-                    matrix = shape.transformation.matrix
-                    self._store_placement(step_id, transposed(matrix), definitions)
-            except Exception as ex:
-                raise SpeckleException(
-                    f"Failed to convert curve geometry with id: {step_id}"
-                ) from ex
-            if not iterator.next():
-                break
+                shape = create_curve_shape(product)
+            except Exception:
+                continue
+            self._store_curve_shape(shape)
+        skipped = self._definitions.oversized_curves_skipped
+        if skipped:
+            noun = "line" if skipped == 1 else "lines"
+            logger.warning("Left out %d %s beyond 100000 km", skipped, noun)
+
+    def _store_curve_shape(self, shape: TriangulationElement) -> None:
+        self.curve_geometries_count += 1
+        step_id = cast(int, shape.id)
+        product = self.ifc_file.by_id(step_id)
+        try:
+            definitions = self._definitions.curve_definitions_for(
+                cast(Triangulation, shape.geometry),
+                product if product.is_a("IfcGrid") else None,
+                self.ifc_file,
+                list(shape.transformation.matrix),
+            )
+            if definitions:
+                matrix = shape.transformation.matrix
+                self._store_placement(step_id, transposed(matrix), definitions)
+        except Exception as ex:
+            raise SpeckleException(
+                f"Failed to convert curve geometry with id: {step_id}"
+            ) from ex
 
     def _store_placement(
         self, step_id: int, transform: list[float], definitions: list
