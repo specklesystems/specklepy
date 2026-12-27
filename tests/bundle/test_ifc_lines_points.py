@@ -1389,10 +1389,16 @@ def test_a_shape_placed_relative_to_itself_does_not_crash_the_import(model, draw
     assert not model.displayed(product.GlobalId)
 
 
-def test_a_map_whose_target_is_its_own_representation_does_not_crash_the_import(model):
+@pytest.mark.parametrize("holder", ["representation", "bare", "set"])
+def test_a_map_target_that_leads_back_to_it_does_not_crash_the_import(model, holder):
     item = _mapped(model, [model.circle()], _operator(model, 3, (0, 0, 0)))
-    looped = model.representation("Body", "MappedRepresentation", [item])
-    model.product("IfcBuildingElementProxy", [looped])
+    shown = model.representation("Body", "MappedRepresentation", [item])
+    model.product("IfcBuildingElementProxy", [shown])
+    looped = {
+        "representation": lambda: shown,
+        "bare": lambda: model.f.create_entity("IfcShapeRepresentation", Items=[item]),
+        "set": lambda: model.f.create_entity("IfcGeometricSet", Elements=[item]),
+    }[holder]()
     target = item.MappingTarget
     text = model.f.to_string()
     old = f",#{target.id()});"

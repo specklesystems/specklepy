@@ -169,14 +169,21 @@ def placement_loops(product: entity_instance, known: dict[int, bool]) -> bool:
 
 def _refuse_nesting(part: entity_instance) -> None:
     """An origin or a target holds points and directions, which hold numbers. What
-    goes deeper can lead back to itself, or grow without end when it is copied."""
-    for value in part:
-        if isinstance(value, entity_instance) and any(
-            isinstance(inner, entity_instance)
-            for held in value
-            for inner in (held if isinstance(held, tuple) else (held,))
-        ):
-            raise ValueError(f"#{part.id()} holds more than points and directions")
+    goes deeper can lead back to itself, and copying that crashes the process."""
+    if any(_entities_in(held) for held in _entities_in(part)):
+        raise ValueError(f"#{part.id()} holds more than points and directions")
+
+
+def _entities_in(part: entity_instance) -> list[entity_instance]:
+    found: list[entity_instance] = []
+    pending = list(part)
+    while pending:
+        value = pending.pop()
+        if isinstance(value, entity_instance):
+            found.append(value)
+        elif isinstance(value, tuple):
+            pending.extend(value)
+    return found
 
 
 def _placement_matrix(placement: entity_instance) -> np.ndarray:
