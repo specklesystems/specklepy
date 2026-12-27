@@ -314,6 +314,32 @@ def test_products_that_share_a_solid_share_one_shape(tmp_path):
     assert len({v["definition"] for v in views}) == 1
 
 
+def test_solids_that_differ_only_in_size_keep_their_own_shape(tmp_path):
+    f, products = _shared_solid_file(n=2)
+    shape = products[1].Representation.Representations[0]
+    shape.Items = [_cube_brep(f, size=2.0)]
+    con, g = _import(f, tmp_path)
+
+    assert _geometry_count(con, g) == 2
+    sizes = []
+    for product in products:
+        [(content,)] = con.execute(
+            f"""
+            SELECT geo.content
+            FROM {g}.eav.objects.parquet') o
+            JOIN {g}.envelope.relations.parquet') i
+              ON i.src = o.object_index AND i.rel = {int(Rel.DISPLAY_INSTANCE)}
+            JOIN {g}.envelope.nodes.parquet') n ON n.id = i.dst
+            JOIN {g}.envelope.relations.parquet') d
+              ON d.src = n.def_ref AND d.rel = {int(Rel.DEFINES)}
+            JOIN {g}.geometries.parquet') geo ON geo.geometryIndex = d.dst
+            WHERE o.application_id = '{product.GlobalId}'
+            """
+        ).fetchall()
+        sizes.append(max(sgeo.decode(bytes(content)).vertices))
+    assert sizes == pytest.approx([1.0, 2.0])
+
+
 def test_many_products_that_share_one_solid_share_one_shape(tmp_path):
     ifc_file, products = _shared_solid_file(n=20)
     con, g = _import(ifc_file, tmp_path)

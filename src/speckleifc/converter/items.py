@@ -14,6 +14,8 @@ from ifcopenshell.util.unit import calculate_unit_scale
 
 logger = logging.getLogger(__name__)
 
+# Not the id of any item, so each user of the map learns that it cannot be read.
+_UNREADABLE = frozenset({0})
 PlacedItem = tuple[entity_instance, np.ndarray]
 # Long enough to keep its digits beside an origin thousands of kilometres away.
 _PROBE_STEP = 10_000.0
@@ -75,7 +77,13 @@ class ItemReader:
                         yield element, transform
             elif item.is_a("IfcMappedItem"):
                 mapped = mapped_representation(item)
-                if mapped is not None and self._ids_in_representation(mapped):
+                if mapped is None:
+                    continue
+                held = self._ids_in_representation(mapped)
+                if held == _UNREADABLE:
+                    # Not walked: maps around it can lead here by very many ways.
+                    logger.warning("Left out mapped item #%d", item.id())
+                elif held:
                     try:
                         own = self._mapped_item_transform(item)
                         placed = list(self._walk(mapped.Items, transform @ own))
@@ -150,8 +158,7 @@ class ItemReader:
             try:
                 self._ids_in_map[key] = self.ids_in(representation.Items)
             except Exception:
-                # Not the id of any item, so each user reads the map and says so.
-                self._ids_in_map[key] = frozenset({0})
+                self._ids_in_map[key] = _UNREADABLE
         return self._ids_in_map[key]
 
 

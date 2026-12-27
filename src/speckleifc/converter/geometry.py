@@ -69,6 +69,8 @@ def geometry_to_speckle(geometry: Triangulation) -> list[tuple[Mesh, RenderMater
     if corners.size != material_ids.size * 3 or material_ids.size == 0:
         # Not really expected, but occasionally some meshes fail to triangulate
         return []
+    if material_ids.min() < 0 or material_ids.max() >= max(len(materials), 1):
+        raise ValueError(f"No material for some triangles of {geometry.id}")
 
     app_id = cast(str, geometry.id)
     triangles = corners.reshape(-1, 3)

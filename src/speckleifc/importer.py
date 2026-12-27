@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import importlib.metadata
 import logging
+import math
 import time
 from typing import cast
 
@@ -73,6 +74,7 @@ from specklepy.bundle.envelope_writer import Producer, SceneViewKey
 from specklepy.bundle.spec import Rel
 from specklepy.logging.exceptions import SpeckleException
 from specklepy.logging.telemetry import start_activity
+from specklepy.objects.geometry import Point, PointCloud
 
 logger = logging.getLogger(__name__)
 
@@ -298,33 +300,37 @@ class ImportJob:
         if not items:
             return 0
         placement = self._transform_of(product)
-        found: list[BundleDefinition] = []
+        found: list[tuple[tuple[int, bytes], Point | PointCloud | None, float]] = []
         total_left_out = 0
         for n, (item, transform) in enumerate(items):
             place = (item.id(), transform.tobytes())
-            reach, definitions = self._shared_points.get(place, (None, []))
-            if reach is None or not keeps_every_line(reach, transposed(placement)):
-                geometry = point_geometry(item, transform, reader.unit_scale)
-                if geometry is None:
-                    continue
-                reach = point_reach(geometry)
-                shared = keeps_every_line(reach, transposed(placement))
-                geometry, left_out = within_limit(geometry, placement)
-                total_left_out += left_out
-                if geometry is None:
-                    continue
+            reach, _ = self._shared_points.get(place, (math.inf, []))
+            if keeps_every_line(reach, transposed(placement)):
+                found.append((place, None, reach))
+                continue
+            geometry = point_geometry(item, transform, reader.unit_scale)
+            if geometry is None:
+                continue
+            reach = point_reach(geometry)
+            geometry, left_out = within_limit(geometry, placement)
+            total_left_out += left_out
+            if geometry is not None:
                 # Not the GlobalId, which a malformed file can give to two products.
-                geometry.applicationId = (
-                    f"{item.id()}_pts{len(self._shared_points)}"
-                    if shared
-                    else f"{product.id()}_pt{n}"
-                )
-                definitions = self._definitions.point_definitions_for([geometry])
-                if shared:
-                    self._shared_points[place] = (reach, definitions)
-            found.extend(definitions)
-        if found:
-            self._store_placement(product.id(), placement, found)
+                geometry.applicationId = f"{product.id()}_pt{n}"
+                found.append((place, geometry, reach))
+
+        # Only now, as an item that cannot be read leaves out the whole product.
+        definitions: list[BundleDefinition] = []
+        for place, geometry, reach in found:
+            if geometry is None:
+                definitions.extend(self._shared_points[place][1])
+                continue
+            made = self._definitions.point_definitions_for([geometry])
+            if keeps_every_line(reach, transposed(placement)):
+                self._shared_points[place] = (reach, made)
+            definitions.extend(made)
+        if definitions:
+            self._store_placement(product.id(), placement, definitions)
         return total_left_out
 
     def _transform_of(self, product: entity_instance) -> list[float]:

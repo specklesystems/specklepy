@@ -18,7 +18,10 @@ from speckleifc.converter.geometry import (  # noqa: E402
     keeps_every_line,
 )
 from speckleifc.converter.items import ItemReader  # noqa: E402
-from speckleifc.ifc_geometry_processing import open_ifc  # noqa: E402
+from speckleifc.ifc_geometry_processing import (  # noqa: E402
+    create_curve_item_shape,
+    open_ifc,
+)
 from speckleifc.importer import ImportJob  # noqa: E402
 from specklepy.bundle.sgeo import decode  # noqa: E402
 from specklepy.bundle.spec import NodeKind, Rel  # noqa: E402
@@ -1042,6 +1045,13 @@ def test_products_that_share_a_drawing_build_its_lines_once(
     model, beside, easting, monkeypatch
 ):
     built = _record_lines(monkeypatch)
+    shaped = []
+
+    def shape(item):
+        shaped.append(item.id())
+        return create_curve_item_shape(item)
+
+    monkeypatch.setattr("speckleifc.importer.create_curve_item_shape", shape)
     items = [model.polyline((0, i, 0), (1000, i, 0)) for i in range(3)]
     if beside == "circle":
         items.append(model.circle())
@@ -1052,6 +1062,7 @@ def test_products_that_share_a_drawing_build_its_lines_once(
     model.run()
 
     assert len(built) == len(items)
+    assert len(shaped) == len(set(shaped)) == (beside == "circle")
     assert [len(_polylines(model, p.GlobalId)) for p in products] == [len(items)] * 5
 
 
@@ -1125,6 +1136,49 @@ def test_a_map_that_cannot_be_read_costs_its_users_no_other_curve(model, caplog)
     assert [len(_polylines(model, p.GlobalId)) for p in products] == [1, 1]
     for mapped_id in mapped_ids:
         assert f"Left out mapped item #{mapped_id}" in caplog.text
+
+
+def test_a_product_with_an_unreadable_point_stores_none_of_them(model):
+    good, bad = model.point(1000, 0, 0), model.point(2000, 0, 0)
+    product = model.product(
+        "IfcBuildingElementProxy",
+        [model.representation("Body", "Curve3D", [good, bad])],
+    )
+    rows, count = re.subn(
+        rf"#{bad.id()}=IFCCARTESIANPOINT\(.*\);",
+        f"#{bad.id()}=IFCCARTESIANPOINT((1.,2.,3.,4.,5.));",
+        model.f.to_string(),
+    )
+    assert count == 1
+    model.f = ifcopenshell.file.from_string(rows)
+    model.run()
+
+    assert model.displayed(product.GlobalId) == []
+    stored = duckdb.sql(f"SELECT type FROM {model._table('geometries')}").fetchall()
+    assert ("points",) not in stored
+
+
+def test_an_unreadable_map_is_not_walked_by_each_way_to_it(model, caplog):
+    line = model.polyline((0, 0, 0), (1000, 0, 0))
+    items = [model.f.create_entity("IfcGeometricSet", Elements=[line])]
+    for _ in range(6):
+        target = _operator(model, 3, (0, 0, 0))
+        source = _map_of(model, items)
+        items = [
+            model.f.create_entity(
+                "IfcMappedItem", MappingSource=source, MappingTarget=target
+            )
+            for _ in range(2)
+        ]
+    rows = model.f.to_string().replace(
+        f"IFCGEOMETRICSET((#{line.id()}))", "IFCGEOMETRICSET((5))"
+    )
+    broken = ifcopenshell.file.from_string(rows)
+    reader = ItemReader(broken, "IfcCurve")
+    with caplog.at_level("WARNING"):
+        assert reader.read([broken.by_id(item.id()) for item in items]) == []
+
+    assert len(caplog.records) == 2
 
 
 def test_maps_around_a_map_keep_no_copy_of_its_ids(model):
