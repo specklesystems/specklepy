@@ -330,19 +330,19 @@ def _get_ifc_element_type_properties(
     property_units: bool,
     kept_types: dict[str, dict[object, dict[str, str]]] | None = None,
 ) -> dict[str, object]:
-    entries: list[tuple[str | None, tuple[dict[str, Any], dict[str, str]]]] = []
-    seen: set[int] = set()
+    entries: dict[int, tuple[str | None, tuple[dict[str, Any], dict[str, str]]]] = {}
     for definition in element.HasPropertySets or []:
         if not definition.is_a("IfcPropertySet"):
             continue
-        if definition.id() in seen:
-            continue
-        seen.add(definition.id())
 
         types: dict[str, str] = {}
         properties = _get_properties(definition.HasProperties, property_units, types)
-        entries.append((definition.Name, (properties, types)))
-    return _split_types(entries, "Element Type Property Sets", kept_types)
+        # A set that is related twice counts where it stands last, as last-wins did.
+        entries.pop(definition.id(), None)
+        entries[definition.id()] = (definition.Name, (properties, types))
+    return _split_types(
+        list(entries.values()), "Element Type Property Sets", kept_types
+    )
 
 
 def _get_ifc_object_properties(
@@ -350,8 +350,9 @@ def _get_ifc_object_properties(
     property_units: bool,
     kept_types: dict[str, dict[object, dict[str, str]]] | None = None,
 ) -> Tuple[dict[str, object], dict[str, object]]:
-    pset_entries: list[tuple[str | None, tuple[dict[str, Any], dict[str, str]]]] = []
-    seen_psets: set[int] = set()
+    pset_entries: dict[
+        int, tuple[str | None, tuple[dict[str, Any], dict[str, str]]]
+    ] = {}
     qtos: dict[str, object] = {}
 
     for rel in getattr(element, "IsDefinedBy", []):
@@ -364,16 +365,17 @@ def _get_ifc_object_properties(
 
         try:
             if definition.is_a("IfcPropertySet"):
-                if definition.id() in seen_psets:
-                    continue
-                seen_psets.add(definition.id())
                 types: dict[str, str] = {}
                 properties = _get_properties(
                     definition.HasProperties, property_units, types
                 )
 
                 if properties:
-                    pset_entries.append((definition.Name, (properties, types)))
+                    pset_entries.pop(definition.id(), None)
+                    pset_entries[definition.id()] = (
+                        definition.Name,
+                        (properties, types),
+                    )
 
             elif definition.is_a("IfcElementQuantity"):
                 quantities_data = _get_quantities(definition.Quantities, element)
@@ -387,7 +389,10 @@ def _get_ifc_object_properties(
             print(f"Skipping {definition}")
             continue
 
-    return (_split_types(pset_entries, "Property Sets", kept_types), qtos)
+    return (
+        _split_types(list(pset_entries.values()), "Property Sets", kept_types),
+        qtos,
+    )
 
 
 def _note_kept_hints(

@@ -208,6 +208,33 @@ def test_the_same_occurrence_set_related_twice_is_kept_once():
     assert sets == {"Cut": {"A": "1"}}
 
 
+@pytest.mark.parametrize("on_type", [False, True])
+def test_a_set_that_is_related_again_counts_where_it_stands_last(on_type):
+    f = _file()
+    cube = f.by_guid(CUBE_GUID)
+    if on_type:
+        kind = api.run("root.create_entity", f, ifc_class="IfcBuildingElementProxyType")
+        api.run("type.assign_type", f, related_objects=[cube], relating_type=kind)
+        first = _add_pset(f, kind, "Cut", {"A": "1"})
+        _add_pset(f, kind, "Cut", {"B": "2"})
+        kind.HasPropertySets = [*kind.HasPropertySets, first]
+    else:
+        first = _add_pset(f, cube, "Cut", {"A": "1"})
+        _add_pset(f, cube, "Cut", {"B": "2"})
+        f.create_entity(
+            "IfcRelDefinesByProperties",
+            GlobalId=ifcopenshell.guid.new(),
+            RelatedObjects=[cube],
+            RelatingPropertyDefinition=first,
+        )
+
+    group = "Element Type Property Sets" if on_type else "Property Sets"
+    sets = extract_properties(cube)[group]
+
+    assert sets["Cut"] == {"A": "1"}
+    assert sets["Cut (2)"] == {"B": "2"}
+
+
 def test_an_unnamed_set_keeps_the_none_key():
     f = _file()
     cube = f.by_guid(CUBE_GUID)
