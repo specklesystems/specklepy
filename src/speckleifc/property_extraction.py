@@ -224,24 +224,72 @@ def _get_attributes(element: entity_instance) -> dict[str, object]:
     return element.get_info(True, False, scalar_only=True)
 
 
+def _numbered_property_sets(
+    entries: list[tuple[str | None, dict[str, Any]]],
+) -> dict[str | None, object]:
+    """Keep every set. The last set of a name keeps that name, as last-wins did.
+    Earlier sets of the same name get `` (2)``, `` (3)``, … on the full original
+    name, skipping names already reserved or assigned (ENG-12341).
+    """
+    unnamed = [props for name, props in entries if name is None]
+    named = [(name, props) for name, props in entries if name is not None]
+
+    reserved = {name for name, _ in named}
+    last_index: dict[str, int] = {}
+    for index, (name, _) in enumerate(named):
+        last_index[name] = index
+
+    assigned: list[str | None] = [None] * len(named)
+    used: set[str] = set()
+    for name, index in last_index.items():
+        assigned[index] = name
+        used.add(name)
+
+    for index, (name, _) in enumerate(named):
+        if assigned[index] is not None:
+            continue
+        suffix = 2
+        candidate = f"{name} ({suffix})"
+        while candidate in reserved or candidate in used:
+            suffix += 1
+            candidate = f"{name} ({suffix})"
+        assigned[index] = candidate
+        used.add(candidate)
+
+    result: dict[str | None, object] = {
+        assigned[index]: named[index][1] for index in range(len(named))
+    }
+    if unnamed:
+        result[None] = unnamed[-1]
+    return result
+
+
 def _get_ifc_element_type_properties(
     element: entity_instance, property_units: bool
 ) -> dict[str, object]:
-    result: dict[str, object] = {}
+    entries: list[tuple[str | None, dict[str, Any]]] = []
+    seen: set[int] = set()
     for definition in element.HasPropertySets or []:
         if not definition.is_a("IfcPropertySet"):
             continue
+        if definition.id() in seen:
+            continue
+        seen.add(definition.id())
 
-        result[definition.Name] = _get_properties(
-            definition.HasProperties, property_units
+        entries.append(
+            (
+                definition.Name,
+                _get_properties(definition.HasProperties, property_units),
+            )
         )
-    return result
+    return _numbered_property_sets(entries)
 
 
 def _get_ifc_object_properties(
     element: entity_instance, property_units: bool
 ) -> Tuple[dict[str, object], dict[str, object]]:
-    psets: dict[str, object] = {}
+    pset_entries: list[tuple[str | None, dict[str, Any]]] = []
+    seen_psets: set[int] = set()
     qtos: dict[str, object] = {}
 
     for rel in getattr(element, "IsDefinedBy", []):
@@ -254,11 +302,13 @@ def _get_ifc_object_properties(
 
         try:
             if definition.is_a("IfcPropertySet"):
-                set_name = definition.Name
+                if definition.id() in seen_psets:
+                    continue
+                seen_psets.add(definition.id())
                 properties = _get_properties(definition.HasProperties, property_units)
 
                 if properties:
-                    psets[set_name] = properties
+                    pset_entries.append((definition.Name, properties))
 
             elif definition.is_a("IfcElementQuantity"):
                 quantities_data = _get_quantities(definition.Quantities, element)
@@ -272,7 +322,7 @@ def _get_ifc_object_properties(
             print(f"Skipping {definition}")
             continue
 
-    return (psets, qtos)
+    return (_numbered_property_sets(pset_entries), qtos)
 
 
 def _get_properties(
