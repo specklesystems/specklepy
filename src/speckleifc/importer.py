@@ -2,10 +2,11 @@
 
 Two passes over the file: the geometry iterator interns definitions/materials
 (:mod:`~speckleifc.converter.node` managers over
-:mod:`~speckleifc.converter.geometry`) and caches per-element placements, then the
-spatial tree walk emits containers and object rows
-(:mod:`~speckleifc.converter.object`). The relation-only sweeps
-(:mod:`~speckleifc.converter.relation`) and the model-scoped rows
+:mod:`~speckleifc.converter.geometry`) and caches per-element placements, with the
+triangles of large meshes straight from the file
+(:mod:`~speckleifc.converter.file_meshes`), then the spatial tree walk emits
+containers and object rows (:mod:`~speckleifc.converter.object`). The relation-only
+sweeps (:mod:`~speckleifc.converter.relation`) and the model-scoped rows
 (:mod:`~speckleifc.converter.model`) run once at the end.
 """
 
@@ -19,10 +20,11 @@ from typing import cast
 
 import numpy as np
 from ifcopenshell.entity_instance import entity_instance
-from ifcopenshell.geom import file
+from ifcopenshell.geom import file, iterator
 from ifcopenshell.ifcopenshell_wrapper import Triangulation, TriangulationElement
 
 from speckleifc.converter import relation
+from speckleifc.converter.file_meshes import FileMeshes, StandInLostError
 from speckleifc.converter.geometry import (
     CurveDrawing,
     keeps_every_line,
@@ -213,6 +215,34 @@ class ImportJob:
     # ── geometry pre-pass ────────────────────────────────────────────────────
 
     def _pre_process_geometry(self) -> None:
+        with_mesh: set[int] = set()
+        without_mesh: set[int] = set()
+        with FileMeshes(self.ifc_file) as meshes:
+            found_3d, context_ids, lost = self._convert_solids(
+                meshes, with_mesh, without_mesh
+            )
+        if lost:
+            logger.warning(
+                "%d products did not get the meshes of the file; shaping them again",
+                len(lost),
+            )
+            if with_mesh or without_mesh:
+                iterator = create_geometry_iterator(self.ifc_file, context_ids, lost)
+                if iterator.initialize():
+                    self._convert_shapes(iterator, None, with_mesh, without_mesh)
+            else:
+                # Only a stand-in was found, so these may be the wrong contexts.
+                found_3d, _, _ = self._convert_solids(None, with_mesh, without_mesh)
+
+        # ENG-12367: a file of lines has no 3D iterator yield.
+        self._pre_process_curves(with_mesh, without_mesh)
+        self._pre_process_points(with_mesh)
+        if not found_3d and not self._placements:
+            raise SpeckleException("Failed to find any geometry in file")
+
+    def _convert_solids(
+        self, meshes: FileMeshes | None, with_mesh: set[int], without_mesh: set[int]
+    ) -> tuple[bool, list[int] | None, list[entity_instance]]:
         context_ids: list[int] | None = None
         iterator = create_geometry_iterator(self.ifc_file)
         found_3d = iterator.initialize()
@@ -232,41 +262,47 @@ class ImportJob:
                 found_3d = iterator.initialize()
 
         self.progress.report("Converting geometries", None)
-
-        with_mesh: set[int] = set()
-        without_mesh: set[int] = set()
+        lost = []
         if found_3d:
-            while True:
-                shape = cast(TriangulationElement, iterator.get())
+            lost = self._convert_shapes(iterator, meshes, with_mesh, without_mesh)
+        return found_3d, context_ids, lost
+
+    def _convert_shapes(
+        self,
+        shapes: iterator,
+        meshes: FileMeshes | None,
+        with_mesh: set[int],
+        without_mesh: set[int],
+    ) -> list[entity_instance]:
+        """Returns the products whose stand-ins IfcOpenShell did not give back."""
+        lost = []
+        while True:
+            shape = cast(TriangulationElement, shapes.get())
+            step_id = cast(int, shape.id)
+            try:
+                definitions = self._definitions.definitions_for(
+                    cast(Triangulation, shape.geometry), meshes
+                )
                 self.geometries_count += 1
-                step_id = cast(int, shape.id)
-                try:
-                    definitions = self._definitions.definitions_for(
-                        cast(Triangulation, shape.geometry)
-                    )
-                    if definitions:
-                        with_mesh.add(step_id)
-                        matrix = shape.transformation.matrix
-                        self._placements[step_id] = (transposed(matrix), definitions)
-                    else:
-                        without_mesh.add(step_id)
-                except Exception as ex:
-                    raise SpeckleException(
-                        f"Failed to convert geometry with id: {step_id}"
-                    ) from ex
+                if definitions:
+                    with_mesh.add(step_id)
+                    matrix = shape.transformation.matrix
+                    self._placements[step_id] = (transposed(matrix), definitions)
+                else:
+                    without_mesh.add(step_id)
+            except StandInLostError:
+                lost.append(self.ifc_file.by_id(step_id))
+            except Exception as ex:
+                raise SpeckleException(
+                    f"Failed to convert geometry with id: {step_id}"
+                ) from ex
 
-                if self.progress.should_report_progress():
-                    self.progress.report(
-                        f"Converted {self.geometries_count:,} geometries", None
-                    )
-                if not iterator.next():
-                    break
-
-        # ENG-12367: a file of lines has no 3D iterator yield.
-        self._pre_process_curves(with_mesh, without_mesh)
-        self._pre_process_points(with_mesh)
-        if not found_3d and not self._placements:
-            raise SpeckleException("Failed to find any geometry in file")
+            if self.progress.should_report_progress():
+                self.progress.report(
+                    f"Converted {self.geometries_count:,} geometries", None
+                )
+            if not shapes.next():
+                return lost
 
     def _pre_process_points(self, with_mesh: set[int]) -> None:
         # ENG-12372: IfcOpenShell does not shape IfcCartesianPoint items.

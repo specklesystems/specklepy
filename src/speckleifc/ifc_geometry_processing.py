@@ -139,11 +139,21 @@ def contexts_for_3d_representations(ifc_file: file) -> list[int]:
 
 
 def create_geometry_iterator(
-    ifc_file: file | sqlite, context_ids: list[int] | None = None
+    ifc_file: file | sqlite,
+    context_ids: list[int] | None = None,
+    products: list[entity_instance] | None = None,
 ) -> iterator:
     ifc_settings = _create_iterator_settings()
     if context_ids:
         ifc_settings.set("context-ids", context_ids)
+    if products:
+        return iterator(
+            ifc_settings,
+            ifc_file,
+            multiprocessing.cpu_count(),
+            include=products,
+            geometry_library=GEOMETRY_LIBRARY,  # type: ignore
+        )
     # An opening's void is cut from its host's geometry regardless of this filter;
     # the opening's own solid is never something we want to display.
     exclude: list[str] | list[entity_instance] = ["IfcOpeningElement"]

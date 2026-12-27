@@ -9,7 +9,7 @@ import logging
 import math
 import struct
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
 from typing import Any, cast
 
@@ -59,46 +59,110 @@ def placed_curve(geometry: Triangulation, transform: np.ndarray) -> CurveDrawing
     )
 
 
-def geometry_to_speckle(geometry: Triangulation) -> list[tuple[Mesh, RenderMaterial]]:
-    """Split one triangulation into per-style meshes, paired with their material.
+@dataclass
+class Solid:
+    """The part of a Triangulation that meshes are made of."""
+
+    id: str
+    triangles: np.ndarray
+    """Three corner indices a row"""
+    vertices: np.ndarray
+    normals: np.ndarray
+    material_ids: np.ndarray
+    materials: Sequence[style]
+
+    def part(self, start: int, end: int) -> Solid:
+        """The triangles from ``start`` up to ``end``, with only their own vertices"""
+        used = self.triangles[start:end].reshape(-1)
+        return replace(
+            self,
+            triangles=np.arange(used.size, dtype=np.int32).reshape(-1, 3),
+            vertices=self.vertices[used],
+            normals=self.normals[used],
+            material_ids=self.material_ids[start:end],
+        )
+
+    def joined(self, parts: list[Solid]) -> Solid:
+        """The parts, each as :meth:`part` gives it, as one solid"""
+        count = sum(part.material_ids.size for part in parts)
+        return replace(
+            self,
+            triangles=np.arange(count * 3, dtype=np.int32).reshape(-1, 3),
+            vertices=np.concatenate([part.vertices for part in parts]),
+            normals=np.concatenate([part.normals for part in parts]),
+            material_ids=np.concatenate([part.material_ids for part in parts]),
+        )
+
+
+def read_solid(geometry: Triangulation) -> Solid:
+    corners = np.frombuffer(geometry.faces_buffer, dtype=np.int32)
+    material_ids = np.frombuffer(geometry.material_ids_buffer, dtype=np.int32)
+    if corners.size != material_ids.size * 3:
+        # Not really expected, but occasionally some meshes fail to triangulate
+        corners, material_ids = corners[:0], material_ids[:0]
+    return Solid(
+        id=cast(str, geometry.id),
+        triangles=corners.reshape(-1, 3),
+        vertices=np.frombuffer(geometry.verts_buffer).reshape(-1, 3),
+        normals=np.frombuffer(geometry.normals_buffer).reshape(-1, 3),
+        material_ids=material_ids,
+        materials=cast(Sequence[style], geometry.materials),
+    )
+
+
+def flat_solid(like: Solid, corners: np.ndarray) -> Solid:
+    """Flat triangles in the first material of ``like``, without those of no area.
+    ``corners`` has three points a triangle."""
+    normals = np.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0])
+    areas = np.linalg.norm(normals, axis=1)
+    shown = areas > 0
+    normals = normals[shown] / areas[shown, None] + 0.0
+    count = len(normals)
+    return replace(
+        like,
+        triangles=np.arange(count * 3, dtype=np.int32).reshape(-1, 3),
+        vertices=corners[shown].reshape(-1, 3),
+        normals=np.repeat(normals, 3, axis=0),
+        material_ids=np.full(count, like.material_ids[0], dtype=np.int32),
+    )
+
+
+def geometry_to_speckle(solid: Solid) -> list[tuple[Mesh, RenderMaterial]]:
+    """Split one solid into per-style meshes, paired with their material.
 
     A style with no faces yields a zero-vertex mesh — callers skip those.
     """
-    materials = cast(Sequence[style], geometry.materials)
-    corners, vertices, normals, material_ids = _solid_arrays(geometry)
-    if corners.size != material_ids.size * 3 or material_ids.size == 0:
-        # Not really expected, but occasionally some meshes fail to triangulate
+    material_ids = solid.material_ids
+    if material_ids.size == 0:
         return []
-    if material_ids.min() < 0 or material_ids.max() >= max(len(materials), 1):
-        raise ValueError(f"No material for some triangles of {geometry.id}")
+    count = max(len(solid.materials), 1)
+    if material_ids.min() < 0 or material_ids.max() >= count:
+        raise ValueError(f"No material for some triangles of {solid.id}")
 
-    app_id = cast(str, geometry.id)
-    triangles = corners.reshape(-1, 3)
     result = []
-    for i in range(max(len(materials), 1)):
-        used = triangles[material_ids == i].reshape(-1)
+    for i in range(count):
+        used = solid.triangles[material_ids == i].reshape(-1)
         # Each triangle has its own three vertices, after the 3 that counts them.
         faces = np.full((used.size // 3, 4), 3)
         faces[:, 1:] = np.arange(used.size).reshape(-1, 3)
         mesh = Mesh(
             units="m",
-            vertices=vertices[used].reshape(-1).tolist(),
-            vertexNormals=normals[used].reshape(-1).tolist(),
+            vertices=solid.vertices[used].reshape(-1).tolist(),
+            vertexNormals=solid.normals[used].reshape(-1).tolist(),
             faces=faces.reshape(-1).tolist(),
-            applicationId=f"{app_id}_mat{i}",
+            applicationId=f"{solid.id}_mat{i}",
         )
-        result.append((mesh, _material_to_speckle(materials[i])))
+        result.append((mesh, _material_to_speckle(solid.materials[i])))
     return result
 
 
-def solid_content_key(geometry: Triangulation) -> bytes:
-    """The same for two triangulations that give the same meshes and materials. Read
-    before any mesh is built, as most solids of a large file can be copies."""
-    corners, vertices, normals, material_ids = _solid_arrays(geometry)
-    used, renumbered = np.unique(material_ids, return_inverse=True)
-    materials = cast(Sequence[style], geometry.materials)
+def solid_content_key(solid: Solid) -> bytes:
+    """The same for two solids that give the same meshes and materials. Read before
+    any mesh is built, as most solids of a large file can be copies."""
+    used, renumbered = np.unique(solid.material_ids, return_inverse=True)
     return _digest(
-        [corners, vertices, normals, renumbered], [materials[i] for i in used.tolist()]
+        [solid.triangles, solid.vertices, solid.normals, renumbered],
+        [solid.materials[i] for i in used.tolist()],
     )
 
 
@@ -125,18 +189,6 @@ def _digest(arrays: list[np.ndarray], materials: Sequence[style]) -> bytes:
         )
         digest.update(name)
     return digest.digest()
-
-
-def _solid_arrays(
-    geometry: Triangulation,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Corner indices, vertices, normals and the material id of each triangle"""
-    return (
-        np.frombuffer(geometry.faces_buffer, dtype=np.int32),
-        np.frombuffer(geometry.verts_buffer).reshape(-1, 3),
-        np.frombuffer(geometry.normals_buffer).reshape(-1, 3),
-        np.frombuffer(geometry.material_ids_buffer, dtype=np.int32),
-    )
 
 
 def curves_to_speckle(

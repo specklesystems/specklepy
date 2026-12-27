@@ -13,6 +13,7 @@ from ifcopenshell.entity_instance import entity_instance
 from ifcopenshell.geom import file
 from ifcopenshell.ifcopenshell_wrapper import Triangulation
 
+from speckleifc.converter.file_meshes import FileMeshes
 from speckleifc.converter.geometry import (
     CurveDrawing,
     curve_ids,
@@ -22,6 +23,7 @@ from speckleifc.converter.geometry import (
     geometry_to_speckle,
     keeps_every_line,
     mapped_curve_colours,
+    read_solid,
     solid_content_key,
 )
 from speckleifc.converter.grid import label_grid_lines
@@ -87,20 +89,23 @@ class DefinitionManager:
         self._ids_in_maps: dict[int, set[int]] = {}
         self._mapped_colours: tuple[int, dict[int, int | None]] = (0, {})
 
-    def definitions_for(self, geometry: Triangulation) -> list[BundleDefinition]:
+    def definitions_for(
+        self, geometry: Triangulation, meshes: FileMeshes | None = None
+    ) -> list[BundleDefinition]:
         geometry_id = cast(str, geometry.id)
         cached = self._definitions_by_geometry.get(geometry_id)
         if cached is not None:
             return cached
 
-        content_key = solid_content_key(geometry)
-        solid = self._solids_by_content.get(content_key)
-        if solid is None:
-            meshes = geometry_to_speckle(geometry)
-            shown = [(mesh, material) for mesh, material in meshes if mesh.faces]
-            solid = (self._add_definitions(shown), len(meshes) - len(shown))
-            self._solids_by_content[content_key] = solid
-        definitions, empty = solid
+        solid = meshes.solid(geometry) if meshes else read_solid(geometry)
+        content_key = solid_content_key(solid)
+        known = self._solids_by_content.get(content_key)
+        if known is None:
+            styled = geometry_to_speckle(solid)
+            shown = [(mesh, material) for mesh, material in styled if mesh.faces]
+            known = (self._add_definitions(shown), len(styled) - len(shown))
+            self._solids_by_content[content_key] = known
+        definitions, empty = known
         self.empty_meshes_skipped += empty
         self._definitions_by_geometry[geometry_id] = definitions
         return definitions
