@@ -14,7 +14,7 @@ api = pytest.importorskip("ifcopenshell.api")
 from speckleifc.ifc_geometry_processing import open_ifc  # noqa: E402
 from speckleifc.importer import ImportJob  # noqa: E402
 from specklepy.bundle.sgeo import decode  # noqa: E402
-from specklepy.bundle.spec import Rel  # noqa: E402
+from specklepy.bundle.spec import NodeKind, Rel  # noqa: E402
 from specklepy.objects.geometry import Point, PointCloud, Polyline  # noqa: E402
 
 FIXTURE = Path(__file__).parent / "fixtures" / "cube_with_distribution_system.ifc"
@@ -156,6 +156,25 @@ class _Model:
         ).fetchall()
         assert row and row[0][0]
         return [float(v) for v in str(row[0][0]).split(",")]
+
+    def colours(self, guid: str) -> list[int]:
+        rows = duckdb.sql(
+            f"""
+            SELECT mat.argb
+            FROM {self._table("eav.objects")} o
+            JOIN {self._table("envelope.relations")} i
+              ON i.src = o.object_index AND i.rel = {int(Rel.DISPLAY_INSTANCE)}
+            JOIN {self._table("envelope.nodes")} n ON n.id = i.dst
+            JOIN {self._table("envelope.relations")} drel
+              ON drel.src = n.def_ref AND drel.rel = {int(Rel.DEFINES)}
+            JOIN {self._table("envelope.relations")} hm
+              ON hm.src = drel.dst AND hm.rel = {int(Rel.HAS_MATERIAL)}
+            JOIN {self._table("envelope.nodes")} mat ON mat.id = hm.dst
+            WHERE o.application_id = '{guid}' AND mat.kind = {int(NodeKind.MATERIAL)}
+            ORDER BY i.ord
+            """
+        ).fetchall()
+        return [int(argb) for (argb,) in rows]
 
 
 def _lines_only_project():
@@ -724,3 +743,101 @@ def test_a_placed_point_keeps_its_placement(model):
     assert transform[3] == pytest.approx(4.0)
 
 
+def _style_curve(model: _Model, item, rgb: tuple[float, float, float]) -> None:
+    colour = model.f.create_entity(
+        "IfcColourRgb", Red=rgb[0], Green=rgb[1], Blue=rgb[2]
+    )
+    style = model.f.create_entity("IfcCurveStyle", CurveColour=colour)
+    model.f.create_entity("IfcStyledItem", Item=item, Styles=[style])
+
+
+def test_a_line_keeps_its_curve_style_colour(model):
+    line = model.polyline((0, 0, 0), (2000, 0, 0))
+    _style_curve(model, line, (1.0, 0.0, 0.0))
+    product = model.product("IfcBuildingElementProxy", [_curve_set(model, [line])])
+    model.run()
+
+    colours = model.colours(product.GlobalId)
+    assert colours
+    assert colours[0] & 0xFFFFFFFF == 0xFFFF0000
+
+
+def test_a_mapped_line_keeps_the_style_on_the_mapped_item(model):
+    line = model.polyline((0, 0, 0), (2000, 0, 0))
+    mapped_rep = model.representation("FootPrint", "Curve2D", [line])
+    origin = model.f.create_entity(
+        "IfcAxis2Placement3D", Location=model.point(0.0, 0.0, 0.0)
+    )
+    mapped = model.f.create_entity(
+        "IfcMappedItem",
+        MappingSource=model.f.create_entity(
+            "IfcRepresentationMap",
+            MappingOrigin=origin,
+            MappedRepresentation=mapped_rep,
+        ),
+        MappingTarget=model.f.create_entity(
+            "IfcCartesianTransformationOperator3D",
+            LocalOrigin=model.point(0.0, 0.0, 0.0),
+        ),
+    )
+    _style_curve(model, mapped, (0.0, 0.0, 1.0))
+    product = model.product(
+        "IfcBuildingElementProxy",
+        [model.representation("Body", "MappedRepresentation", [mapped])],
+    )
+    model.run()
+
+    colours = model.colours(product.GlobalId)
+    assert colours
+    assert colours[0] & 0xFFFFFFFF == 0xFF0000FF
+
+
+def _mapped_curve_product(model: _Model, source, rgb: tuple[float, float, float]):
+    mapped = model.f.create_entity(
+        "IfcMappedItem",
+        MappingSource=source,
+        MappingTarget=model.f.create_entity(
+            "IfcCartesianTransformationOperator3D",
+            LocalOrigin=model.point(0.0, 0.0, 0.0),
+        ),
+    )
+    _style_curve(model, mapped, rgb)
+    return model.product(
+        "IfcBuildingElementProxy",
+        [model.representation("Body", "MappedRepresentation", [mapped])],
+    )
+
+
+def test_two_mapped_lines_keep_their_own_colours(model):
+    line = model.polyline((0, 0, 0), (2000, 0, 0))
+    mapped_rep = model.representation("FootPrint", "Curve2D", [line])
+    origin = model.f.create_entity(
+        "IfcAxis2Placement3D", Location=model.point(0.0, 0.0, 0.0)
+    )
+    source = model.f.create_entity(
+        "IfcRepresentationMap",
+        MappingOrigin=origin,
+        MappedRepresentation=mapped_rep,
+    )
+    red = _mapped_curve_product(model, source, (1.0, 0.0, 0.0))
+    blue = _mapped_curve_product(model, source, (0.0, 0.0, 1.0))
+    model.run()
+
+    assert model.colours(red.GlobalId)[0] & 0xFFFFFFFF == 0xFFFF0000
+    assert model.colours(blue.GlobalId)[0] & 0xFFFFFFFF == 0xFF0000FF
+
+
+def test_an_annotation_line_is_still_left_out(model):
+    annotation = model.product(
+        "IfcAnnotation",
+        [
+            model.representation(
+                "Annotation",
+                "Curve3D",
+                [model.polyline((0, 0, 0), (1000, 0, 0))],
+            )
+        ],
+    )
+    model.run()
+
+    assert model.displayed(annotation.GlobalId) == []

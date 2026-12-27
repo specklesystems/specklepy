@@ -290,6 +290,7 @@ class ImportJob:
                 cast(Triangulation, shape.geometry),
                 product if product.is_a("IfcGrid") else None,
                 self.ifc_file,
+                product,
                 list(shape.transformation.matrix),
             )
             if definitions:

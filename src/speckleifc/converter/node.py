@@ -114,18 +114,24 @@ class DefinitionManager:
         geometry: Triangulation,
         grid: entity_instance | None = None,
         ifc_file: file | None = None,
+        product: entity_instance | None = None,
         placement: list[float] | None = None,
     ) -> list[BundleDefinition]:
         key = cast(str, geometry.id)
         if grid is not None:
             # two grids can share a drawing, and each has its own names for the lines
             key = f"{key}_{grid.id()}"
-        cached = self._definitions_by_geometry.get(f"crv:{key}")
+        cache_key = f"crv:{key}"
+        if product is not None:
+            cache_key = f"{cache_key}:{product.id()}"
+        cached = self._definitions_by_geometry.get(cache_key)
         if cached is not None:
             return cached
 
         oversized = [0]
-        curves = curves_to_speckle(geometry, key, ifc_file, placement, oversized)
+        curves = curves_to_speckle(
+            geometry, key, ifc_file, product, placement, oversized
+        )
         self.oversized_curves_skipped += oversized[0]
         labels: dict[str, str] = {}
         if grid is not None:
@@ -135,7 +141,7 @@ class DefinitionManager:
             )
             labels = label_grid_lines(grid, lines)
         definitions = self._add_definitions(curves, labels)
-        self._definitions_by_geometry[f"crv:{key}"] = definitions
+        self._definitions_by_geometry[cache_key] = definitions
         return definitions
 
     def point_definitions_for(

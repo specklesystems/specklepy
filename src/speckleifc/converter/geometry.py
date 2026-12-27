@@ -98,6 +98,7 @@ def curves_to_speckle(
     geometry: Triangulation,
     key: str | None = None,
     ifc_file: file | None = None,
+    product: entity_instance | None = None,
     placement: Sequence[float] | None = None,
     oversized: list[int] | None = None,
 ) -> list[tuple[Polyline, RenderMaterial]]:
@@ -111,12 +112,15 @@ def curves_to_speckle(
 
     key = key or cast(str, geometry.id)
     result = []
-    for n, (indices, material_id, _) in enumerate(
+    for n, (indices, material_id, curve_id) in enumerate(
         _usable_runs(geometry, ifc_file, placement, oversized)
     ):
         value = [verts[v * 3 + axis] for v in indices for axis in range(3)]
         polyline = Polyline(value=value, units="m", applicationId=f"{key}_crv{n}")
-        result.append((polyline, _material_to_speckle(materials[material_id])))
+        material = _curve_style_material(
+            ifc_file, curve_id, product
+        ) or _material_to_speckle(materials[material_id])
+        result.append((polyline, material))
     return result
 
 
@@ -156,7 +160,6 @@ def _usable_runs(
     verts = cast(Sequence[float], geometry.verts)
     kept = []
     for run in _connected_runs(geometry):
-        # ENG-12412: an IfcLine with no trim is endless; drop it by kind first.
         if _is_untrimmed_line(ifc_file, run[2]):
             continue
         reason = _run_drop_reason(verts, run[0], placement)
@@ -213,6 +216,116 @@ def _is_untrimmed_line(ifc_file: file | None, curve_id: int) -> bool:
     except RuntimeError:
         return False
     return isinstance(item, entity_instance) and item.is_a("IfcLine")
+
+
+def _curve_style_material(
+    ifc_file: file | None,
+    curve_id: int,
+    product: entity_instance | None = None,
+) -> RenderMaterial | None:
+    # ENG-12368: the curve iterator ignores IfcCurveStyle and yields DefaultMaterial.
+    if ifc_file is None or curve_id <= 0:
+        return None
+    try:
+        item = ifc_file.by_id(curve_id)
+    except RuntimeError:
+        return None
+    if not isinstance(item, entity_instance):
+        return None
+    colour = _styled_curve_colour(item)
+    if colour is None:
+        colour = _mapped_item_curve_colour(product, item)
+    if colour is None:
+        return None
+    return RenderMaterial(
+        applicationId=f"ifc-curve-style-{curve_id}-{colour}",
+        name=None,
+        diffuse=colour,
+        opacity=1.0,
+    )
+
+
+def _styled_curve_colour(item: entity_instance) -> int | None:
+    for styled in getattr(item, "StyledByItem", None) or ():
+        colour = _colour_from_styled_item(styled)
+        if colour is not None:
+            return colour
+    return None
+
+
+def _mapped_item_curve_colour(
+    product: entity_instance | None, item: entity_instance
+) -> int | None:
+    # Colour lives on this product's IfcMappedItem. Another product that shares
+    # the map can style the same source curve differently.
+    if product is None:
+        return None
+    representation = getattr(product, "Representation", None)
+    if representation is None:
+        return None
+    found: list[int] = []
+    for shape in representation.Representations or ():
+        for mapped in shape.Items or ():
+            if not mapped.is_a("IfcMappedItem"):
+                continue
+            if not _mapped_item_holds_curve(mapped, item.id()):
+                continue
+            colour = _styled_curve_colour(mapped)
+            if colour is not None:
+                found.append(colour)
+    if not found or len(set(found)) > 1:
+        return None
+    return found[0]
+
+
+def _mapped_item_holds_curve(mapped: entity_instance, curve_id: int) -> bool:
+    source = mapped.MappingSource
+    mapped_rep = getattr(source, "MappedRepresentation", None) if source else None
+    if mapped_rep is None:
+        return False
+    return _representation_holds_item(mapped_rep, curve_id)
+
+
+def _representation_holds_item(representation: entity_instance, item_id: int) -> bool:
+    for nested in representation.Items or ():
+        if nested.id() == item_id:
+            return True
+        if nested.is_a("IfcMappedItem") and _mapped_item_holds_curve(nested, item_id):
+            return True
+        if nested.is_a("IfcGeometricCurveSet") or nested.is_a("IfcGeometricSet"):
+            for element in nested.Elements or ():
+                if element.id() == item_id:
+                    return True
+    return False
+
+
+def _colour_from_styled_item(styled: entity_instance) -> int | None:
+    if not styled.is_a("IfcStyledItem"):
+        return None
+    for presentation in _presentation_styles(styled):
+        if not presentation.is_a("IfcCurveStyle"):
+            continue
+        colour = presentation.CurveColour
+        if colour is not None and colour.is_a("IfcColourRgb"):
+            return _rgb_to_argb(colour.Red, colour.Green, colour.Blue)
+    return None
+
+
+def _presentation_styles(styled: entity_instance) -> list[entity_instance]:
+    found: list[entity_instance] = []
+    for presentation in styled.Styles or ():
+        if presentation.is_a("IfcPresentationStyleAssignment"):
+            found.extend(presentation.Styles or ())
+        else:
+            found.append(presentation)
+    return found
+
+
+def _rgb_to_argb(red: float, green: float, blue: float) -> int:
+    r_int = max(0, min(255, int(round(red * 255))))
+    g_int = max(0, min(255, int(round(green * 255))))
+    b_int = max(0, min(255, int(round(blue * 255))))
+    return (255 << 24) | (r_int << 16) | (g_int << 8) | b_int
 
 
 def _material_to_speckle(material: style) -> RenderMaterial:
