@@ -350,15 +350,11 @@ def _get_properties(
         elif prop.is_a("IfcPropertyListValue"):
             values = getattr(prop, "ListValues", None)
             if values:
-                result[name] = [
-                    v.wrappedValue if hasattr(v, "wrappedValue") else v for v in values
-                ]
+                result[name] = _one_or_many(name, prop, values, property_units)
         elif prop.is_a("IfcPropertyEnumeratedValue"):
             values = getattr(prop, "EnumerationValues", None)
             if values:
-                result[name] = [
-                    v.wrappedValue if hasattr(v, "wrappedValue") else v for v in values
-                ]
+                result[name] = _one_or_many(name, prop, values, property_units)
 
         # elif prop.is_a("IfcPropertyTableValue"):
         #     properties[name] = #not sure if we want to support these...
@@ -370,21 +366,47 @@ def _get_properties(
     return result
 
 
-def _get_property_units(prop: entity_instance, value: Any) -> str | None:
+def _one_or_many(
+    name: str, prop: entity_instance, values: Any, property_units: bool
+) -> Any:
+    unwrapped = [v.wrappedValue if hasattr(v, "wrappedValue") else v for v in values]
+    # ENG-12521: the bundle skips a list, so one chosen value is stored as that value.
+    if len(unwrapped) != 1:
+        return unwrapped
+    value = unwrapped[0]
+    units = _get_property_units(prop, value, values[0]) if property_units else None
+    return {"name": name, "value": value, "units": units} if units else value
+
+
+def _get_property_units(
+    prop: entity_instance, value: Any, measure: Any = None
+) -> str | None:
     if isinstance(value, bool) or not isinstance(value, int | float):
         return None
     try:
-        return _read_property_units(prop)
+        return _read_property_units(prop, measure)
     except (AttributeError, LookupError, RuntimeError, TypeError):
         # Whatever a malformed file holds in place of a unit must not cost the value.
         return None
 
 
-def _read_property_units(prop: entity_instance) -> str | None:
+def _read_property_units(prop: entity_instance, measure: Any = None) -> str | None:
     """The unit of a single value: its own, else the project's for its measure type."""
-    unit = prop.Unit
+    if measure is None:
+        unit = prop.Unit
+        nominal = prop.NominalValue
+    else:
+        # ENG-12521: a list has Unit; an enumerated value has it on the enumeration.
+        try:
+            unit = prop.Unit
+        except AttributeError:
+            unit = None
+        if unit is None:
+            reference = getattr(prop, "EnumerationReference", None)
+            unit = getattr(reference, "Unit", None) if reference is not None else None
+        nominal = measure
     if unit is None:
-        unit_type = get_measure_unit_type(prop.NominalValue.is_a())
+        unit_type = get_measure_unit_type(nominal.is_a())
         # IfcNumericMeasure is a plain number, which ifcopenshell calls USERDEFINED.
         if unit_type in (None, "USERDEFINED"):
             return None
