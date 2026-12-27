@@ -14,6 +14,7 @@ from __future__ import annotations
 import importlib.metadata
 import logging
 import time
+from collections import defaultdict
 from typing import cast
 
 from ifcopenshell.entity_instance import entity_instance
@@ -37,11 +38,14 @@ from speckleifc.converter.points import (
     product_point_geometries,
 )
 from speckleifc.ifc_geometry_processing import (
+    all_contexts,
     contexts_for_3d_representations,
     create_curve_iterator,
     create_curve_shape,
     create_geometry_iterator,
+    model_contexts,
     product_has_solid_representation,
+    refused_curve_representations,
 )
 from speckleifc.ifc_openshell_helpers import cut_decomposition_loops, get_children
 from speckleifc.progress import ProgressReporter
@@ -257,29 +261,45 @@ class ImportJob:
         ]
         if not products:
             return
-        yielded: set[int] = set()
-        # 3D retry context ids name solid contexts. A Plan drawing is outside
-        # that set, and the curve iterator would then find nothing (ENG-12367).
-        iterator = create_curve_iterator(self.ifc_file, products, None)
-        if iterator.initialize():
-            while True:
-                shape = cast(TriangulationElement, iterator.get())
-                yielded.add(cast(int, shape.id))
-                self._store_curve_shape(shape)
-                if not iterator.next():
-                    break
-        for product in products:
-            if product.id() in yielded or product.id() in self._placements:
-                continue
-            try:
-                shape = create_curve_shape(product)
-            except Exception:
-                continue
-            self._store_curve_shape(shape)
+        # ENG-12523: left to itself, IfcOpenShell reads only the Plan contexts for
+        # curves once one of them holds a drawing, and all other lines are lost.
+        self._read_curves(products, model_contexts(self.ifc_file))
+        self._read_curves(
+            [product for product in products if product.id() not in self._placements],
+            all_contexts(self.ifc_file),
+        )
         skipped = self._definitions.oversized_curves_skipped
         if skipped:
             noun = "line" if skipped == 1 else "lines"
             logger.warning("Left out %d %s beyond 100000 km", skipped, noun)
+
+    def _read_curves(
+        self, products: list[entity_instance], context_ids: list[int]
+    ) -> None:
+        if not products or not context_ids:
+            return
+        yielded: defaultdict[int, set[int]] = defaultdict(set)
+        iterator = create_curve_iterator(self.ifc_file, products, context_ids)
+        if iterator.initialize():
+            while True:
+                shape = cast(TriangulationElement, iterator.get())
+                # A geometry id starts with the id of its representation.
+                representation_id = cast(str, shape.geometry.id).split("-")[0]
+                yielded[cast(int, shape.id)].add(int(representation_id))
+                self._store_curve_shape(shape)
+                if not iterator.next():
+                    break
+        for product in products:
+            for representation in refused_curve_representations(
+                product, yielded[product.id()], context_ids
+            ):
+                try:
+                    shape = create_curve_shape(product, representation)
+                except Exception:
+                    continue
+                if cast(Triangulation, shape.geometry).faces:
+                    continue  # a surface, whose edges are not a drawing
+                self._store_curve_shape(shape)
 
     def _store_curve_shape(self, shape: TriangulationElement) -> None:
         self.curve_geometries_count += 1

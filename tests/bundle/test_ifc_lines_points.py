@@ -248,6 +248,136 @@ def test_each_curve_representation_of_a_product_is_shown(model):
     assert len(_polylines(model, product.GlobalId)) == 3
 
 
+def test_circles_in_representations_of_their_own_are_shown_beside_lines(model):
+    # The curve iterator yields the line and refuses each circle without a word.
+    line = model.representation(
+        "Body", "Curve3D", [model.polyline((0, 0, 0), (1000, 0, 0))]
+    )
+    circles = [
+        model.representation("Body", "Curve3D", [model.circle(radius)])
+        for radius in (1000.0, 500.0)
+    ]
+    product = model.product("IfcBuildingElementProxy", [line, *circles])
+    model.run()
+
+    curves = _polylines(model, product.GlobalId)
+    assert sorted(round(max(map(abs, c.value)), 6) for c in curves) == [0.5, 1.0, 1.0]
+    assert sorted(len(c.value) // 3 > 2 for c in curves) == [False, True, True]
+
+
+def _plan_context(model: _Model):
+    return model.f.create_entity(
+        "IfcGeometricRepresentationContext",
+        ContextType="Plan",
+        CoordinateSpaceDimension=2,
+        Precision=1e-5,
+        WorldCoordinateSystem=model.f.create_entity(
+            "IfcAxis2Placement2D",
+            Location=model.f.create_entity("IfcCartesianPoint", Coordinates=(0.0, 0.0)),
+        ),
+    )
+
+
+def _in_plan(model: _Model, plan, item):
+    drawing = model.representation("FootPrint", "Curve3D", [item])
+    drawing.ContextOfItems = plan
+    return drawing
+
+
+def _in_model(model: _Model, item):
+    return model.representation("Body", "Curve3D", [item])
+
+
+def test_a_plan_drawing_costs_no_other_product_its_model_lines(model):
+    # IfcOpenShell reads only the Plan contexts for curves once one holds a drawing.
+    plan = _plan_context(model)
+    short = model.polyline((0, 0, 0), (1000, 0, 0))
+    tall = model.polyline((0, 0, 0), (0, 3000, 0))
+    in_model = model.product("IfcBuildingElementProxy", [_in_model(model, short)])
+    in_plan = model.product("IfcBuildingElementProxy", [_in_plan(model, plan, tall)])
+    circle = model.product(
+        "IfcBuildingElementProxy", [_in_plan(model, plan, model.circle())]
+    )
+    model.run()
+
+    assert [c.value[3] for c in _polylines(model, in_model.GlobalId)] == [1.0]
+    assert [c.value[4] for c in _polylines(model, in_plan.GlobalId)] == [3.0]
+    assert len(_polylines(model, circle.GlobalId)) == 1
+
+
+@pytest.mark.parametrize("model_item", ["line", "circle"])
+@pytest.mark.parametrize("plan_item", ["line", "circle"])
+def test_a_product_with_a_model_and_a_plan_drawing_shows_the_model_one(
+    model, model_item, plan_item
+):
+    def item(kind: str, size: float):
+        if kind == "circle":
+            return model.circle(size)
+        return model.polyline((0, 0, 0), (size, 0, 0))
+
+    product = model.product(
+        "IfcBuildingElementProxy",
+        [
+            _in_plan(model, _plan_context(model), item(plan_item, 3000.0)),
+            _in_model(model, item(model_item, 1000.0)),
+        ],
+    )
+    model.run()
+
+    curves = _polylines(model, product.GlobalId)
+    assert [round(max(map(abs, c.value)), 6) for c in curves] == [1.0]
+
+
+def _box(model: _Model):
+    corner = model.point(0, 0, 0)
+    box = model.f.create_entity(
+        "IfcBoundingBox", Corner=corner, XDim=1000.0, YDim=1000.0, ZDim=1000.0
+    )
+    return model.representation("Box", "BoundingBox", [box])
+
+
+def test_a_box_beside_a_drawing_adds_no_lines(model):
+    line = model.polyline((0, 0, 0), (1000, 0, 0))
+    with_model_line = model.product(
+        "IfcBuildingElementProxy", [_in_model(model, line), _box(model)]
+    )
+    with_plan_line = model.product(
+        "IfcBuildingElementProxy",
+        [_in_plan(model, _plan_context(model), line), _box(model)],
+    )
+    model.run()
+
+    assert len(_polylines(model, with_model_line.GlobalId)) == 1
+    assert len(_polylines(model, with_plan_line.GlobalId)) == 1
+
+
+def test_a_drawing_without_a_context_does_not_stop_the_import(model):
+    line = model.polyline((0, 0, 0), (1000, 0, 0))
+    stray = model.f.create_entity(
+        "IfcShapeRepresentation",
+        RepresentationIdentifier="Body",
+        RepresentationType="Curve3D",
+        Items=[model.circle()],
+    )
+    product = model.product("IfcBuildingElementProxy", [_in_model(model, line), stray])
+    model.run()
+
+    assert len(_polylines(model, product.GlobalId)) == 1
+
+
+def test_a_line_in_a_context_of_another_name_arrives_beside_a_plan_drawing(model):
+    other = _plan_context(model)
+    other.ContextType = "Sketch"
+    line = model.polyline((0, 0, 0), (1000, 0, 0))
+    in_other = model.product("IfcBuildingElementProxy", [_in_plan(model, other, line)])
+    model.product(
+        "IfcBuildingElementProxy", [_in_plan(model, _plan_context(model), line)]
+    )
+    model.run()
+
+    assert len(_polylines(model, in_other.GlobalId)) == 1
+
+
 def _curve_set(model: _Model, items: list):
     return model.representation(
         "FootPrint",

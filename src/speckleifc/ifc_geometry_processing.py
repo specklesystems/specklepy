@@ -92,6 +92,25 @@ _3D_REPRESENTATION_TYPES = frozenset(
 _DEFAULT_CONTEXT_TYPES = frozenset(("model", "design", "model view", "detail view"))
 
 
+def all_contexts(ifc_file: file) -> list[int]:
+    return [
+        context.id()
+        for context in ifc_file.by_type("IfcGeometricRepresentationContext")
+    ]
+
+
+def model_contexts(ifc_file: file) -> list[int]:
+    """Ids of the Model-family contexts and their sub-contexts."""
+    ids: set[int] = set()
+    for context in ifc_file.by_type("IfcGeometricRepresentationContext", False):
+        context_type = (context.ContextType or "").lower()
+        if context_type in _DEFAULT_CONTEXT_TYPES:
+            ids.add(context.id())
+            for sub in context.HasSubContexts or ():
+                ids.add(sub.id())
+    return sorted(ids)
+
+
 def contexts_for_3d_representations(ifc_file: file) -> list[int]:
     """Context ids IfcOpenShell should read: its own default choice, widened with every
     context a 3D shape representation actually points at.
@@ -105,13 +124,7 @@ def contexts_for_3d_representations(ifc_file: file) -> list[int]:
     selection evidence-based while staying a strict superset of the default, so nothing
     the default converts is lost.
     """
-    ids: set[int] = set()
-    for context in ifc_file.by_type("IfcGeometricRepresentationContext", False):
-        context_type = (context.ContextType or "").lower()
-        if context_type in _DEFAULT_CONTEXT_TYPES:
-            ids.add(context.id())
-            for sub in context.HasSubContexts or ():
-                ids.add(sub.id())
+    ids = set(model_contexts(ifc_file))
     for rep in ifc_file.by_type("IfcShapeRepresentation"):
         is_3d = (rep.RepresentationType or "").lower() in _3D_REPRESENTATION_TYPES
         if is_3d and rep.ContextOfItems is not None:
@@ -187,14 +200,49 @@ def _representation_is_solid(representation: entity_instance) -> bool:
     return rtype in _3D_REPRESENTATION_TYPES
 
 
-def create_curve_shape(product: entity_instance) -> TriangulationElement:
-    """Default mesher shape for a curve product the CURVES iterator refuses.
+def refused_curve_representations(
+    product: entity_instance, yielded: set[int], context_ids: list[int]
+) -> list[entity_instance]:
+    """The representations of a curve product that the CURVES iterator left out.
 
-    A full IfcCircle is one such product (ENG-12412). Weld vertices so
-    ``curves_to_speckle`` can join the edges.
+    ``yielded`` holds the ids of the representations it did shape. It refuses a
+    whole representation, without an error, when that holds a full IfcCircle or an
+    untrimmed IfcLine (ENG-12412), and still yields the product's others.
+    """
+    return [
+        representation
+        for representation in product.Representation.Representations or ()
+        if representation.ContextOfItems is not None
+        and representation.ContextOfItems.id() in context_ids
+        and not {representation.id(), *_mapped_representation_ids(representation)}
+        & yielded
+    ]
+
+
+def _mapped_representation_ids(representation: entity_instance) -> set[int]:
+    """What the iterator can name a mapped representation after."""
+    sources = [
+        item.MappingSource
+        for item in representation.Items or ()
+        if item.is_a("IfcMappedItem")
+    ]
+    return {
+        source.MappedRepresentation.id()
+        for source in sources
+        if source is not None and source.MappedRepresentation is not None
+    }
+
+
+def create_curve_shape(
+    product: entity_instance, representation: entity_instance
+) -> TriangulationElement:
+    """Default mesher shape for a representation the CURVES iterator refuses.
+
+    Weld vertices so ``curves_to_speckle`` can join the edges.
     """
     ifc_settings = _create_iterator_settings()
     ifc_settings.set("weld-vertices", True)
     return cast(
-        TriangulationElement, ifcopenshell.geom.create_shape(ifc_settings, product)
+        TriangulationElement,
+        ifcopenshell.geom.create_shape(ifc_settings, product, representation),
     )
