@@ -42,6 +42,7 @@ class ItemReader:
     def ids_in(self, items: Iterable[entity_instance] | None) -> frozenset[int]:
         """Step ids of what ``read`` finds. A map is walked once for all its users."""
         found: set[int] = set()
+        held: frozenset[int] = frozenset()
         for item in items or ():
             if self._is_wanted(item):
                 found.add(item.id())
@@ -54,8 +55,12 @@ class ItemReader:
             elif item.is_a("IfcMappedItem"):
                 mapped = mapped_representation(item)
                 if mapped is not None:
-                    found |= self._ids_in_representation(mapped)
-        return frozenset(found)
+                    inner = self._ids_in_representation(mapped)
+                    if len(inner) > len(held):
+                        held, inner = inner, held
+                    found |= inner - held
+        # A map around another map holds the same ids, so it needs no copy of them.
+        return held if found <= held else held | found
 
     def _walk(
         self, items: Iterable[entity_instance] | None, transform: np.ndarray
@@ -73,10 +78,14 @@ class ItemReader:
                 if mapped is not None and self._ids_in_representation(mapped):
                     try:
                         own = self._mapped_item_transform(item)
+                        placed = list(self._walk(mapped.Items, transform @ own))
+                    except RecursionError:
+                        # A map that holds itself, once for each of its uses.
+                        raise
                     except Exception:
                         logger.warning("Left out mapped item #%d", item.id())
                         continue
-                    yield from self._walk(mapped.Items, transform @ own)
+                    yield from placed
 
     def _mapped_item_transform(self, item: entity_instance) -> np.ndarray:
         """Shapes a path of three steps in the place of the map's own items.
@@ -138,7 +147,11 @@ class ItemReader:
         if key not in self._ids_in_map:
             # A map that holds itself finds this instead of never ending.
             self._ids_in_map[key] = frozenset()
-            self._ids_in_map[key] = self.ids_in(representation.Items)
+            try:
+                self._ids_in_map[key] = self.ids_in(representation.Items)
+            except Exception:
+                # Not the id of any item, so each user reads the map and says so.
+                self._ids_in_map[key] = frozenset({0})
         return self._ids_in_map[key]
 
 

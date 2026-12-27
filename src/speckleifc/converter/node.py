@@ -4,10 +4,9 @@ materials, definitions, levels, systems and groups — each writing through the
 
 from __future__ import annotations
 
-import hashlib
 import logging
-import struct
 from collections import defaultdict
+from dataclasses import dataclass
 from typing import Any, cast
 
 from ifcopenshell.entity_instance import entity_instance
@@ -18,14 +17,15 @@ from speckleifc.converter.geometry import (
     CurveDrawing,
     curve_ids,
     curves_to_speckle,
+    drawing_content_key,
     drawing_reach,
     geometry_to_speckle,
     keeps_every_line,
     mapped_curve_colours,
+    solid_content_key,
 )
 from speckleifc.converter.grid import label_grid_lines
 from speckleifc.converter.points import default_point_material
-from specklepy.bundle import sgeo
 from specklepy.bundle.builder import (
     BundleBuilder,
     BundleDefinition,
@@ -34,7 +34,7 @@ from specklepy.bundle.builder import (
     BundleObject,
 )
 from specklepy.bundle.spec import Level, Material
-from specklepy.objects.geometry import Mesh, Point, PointCloud
+from specklepy.objects.geometry import Point, PointCloud
 from specklepy.objects.other import RenderMaterial
 
 logger = logging.getLogger(__name__)
@@ -62,36 +62,26 @@ class MaterialManager:
         )
 
 
-def _feed(digest: Any, data: bytes) -> None:
-    digest.update(struct.pack("<I", len(data)))
-    digest.update(data)
-
-
-def _solid_content_key(meshes: list[tuple[Mesh, RenderMaterial]]) -> bytes:
-    digest = hashlib.sha256()
-    digest.update(struct.pack("<I", len(meshes)))
-    for mesh, material in meshes:
-        _feed(digest, sgeo.encode(mesh))
-        _feed(digest, material.name.encode())
-        digest.update(struct.pack("<q", int(material.diffuse)))
-        digest.update(struct.pack("<d", float(material.opacity)))
-    return digest.digest()
+@dataclass
+class _Drawing:
+    key: str
+    reach: float
+    curves: list[int]
 
 
 class DefinitionManager:
-    """DEFINITION nodes: one definition per non-empty style mesh. Solids intern by
-    a SHA-256 of the written mesh and material, because IfcOpenShell gives a new
-    geometry.id to each representation even when several products share one solid
-    (ENG-12421). Length-prefixed fields keep two different mesh lists from hashing
-    as the same input, and the digest keeps the import from holding every blob."""
+    """DEFINITION nodes: one definition per non-empty style mesh. Solids and drawings
+    intern by a digest of their content, because IfcOpenShell can give a new
+    geometry.id to each product even when several share one shape (ENG-12421)."""
 
     def __init__(self, builder: BundleBuilder, materials: MaterialManager) -> None:
         self._builder = builder
         self._materials = materials
         self._definitions_by_geometry: dict[str, list[BundleDefinition]] = {}
-        self._definitions_by_content: dict[bytes, list[BundleDefinition]] = {}
-        self._drawings: dict[str, tuple[float, list[int]]] = {}
-        """geometry id → reach and curve ids"""
+        self._solids_by_content: dict[bytes, tuple[list[BundleDefinition], int]] = {}
+        """content key → definitions and the number of empty meshes left out"""
+        self._drawings: dict[str, _Drawing] = {}
+        self._drawings_by_content: dict[bytes, _Drawing] = {}
         self.empty_meshes_skipped = 0
         self.oversized_curves_skipped = 0
         self._ids_in_maps: dict[int, set[int]] = {}
@@ -103,17 +93,15 @@ class DefinitionManager:
         if cached is not None:
             return cached
 
-        meshes = []
-        for mesh, material in geometry_to_speckle(geometry):
-            if not mesh.faces:
-                self.empty_meshes_skipped += 1
-                continue
-            meshes.append((mesh, material))
-        content_key = _solid_content_key(meshes)
-        definitions = self._definitions_by_content.get(content_key)
-        if definitions is None:
-            definitions = self._add_definitions(meshes)
-            self._definitions_by_content[content_key] = definitions
+        content_key = solid_content_key(geometry)
+        solid = self._solids_by_content.get(content_key)
+        if solid is None:
+            meshes = geometry_to_speckle(geometry)
+            shown = [(mesh, material) for mesh, material in meshes if mesh.faces]
+            solid = (self._add_definitions(shown), len(meshes) - len(shown))
+            self._solids_by_content[content_key] = solid
+        definitions, empty = solid
+        self.empty_meshes_skipped += empty
         self._definitions_by_geometry[geometry_id] = definitions
         return definitions
 
@@ -124,29 +112,20 @@ class DefinitionManager:
         product: entity_instance,
         placement: list[float],
     ) -> list[BundleDefinition]:
-        key = cast(str, geometry.id)
-        is_grid = product.is_a("IfcGrid")
-        if is_grid:
-            # two grids can share a drawing, and each has its own names for the lines
-            key = f"{key}_{product.id()}"
-        colours = self._mapped_colours_of(product)
-        cache_key = f"crv:{key}:{product.id()}"
-        if not is_grid:
-            reach, drawn = self._drawing(geometry)
-            if keeps_every_line(reach, placement):
-                # Only the colours can still differ between the products that share it.
-                shades = [colours.get(curve) for curve in drawn] if colours else []
-                cache_key = f"crv:{key}:shared:{shades if any(shades) else ''}"
-        cached = self._definitions_by_geometry.get(cache_key)
+        drawing = self._drawing(geometry)
+        cached = self.known_curve_definitions(drawing.key, product, placement)
         if cached is not None:
             return cached
 
+        is_grid = product.is_a("IfcGrid")
+        # two grids can share a drawing, and each has its own names for the lines
+        key = f"{drawing.key}_{product.id()}" if is_grid else drawing.key
         oversized = [0]
         curves = curves_to_speckle(
             geometry,
             key,
             ifc_file,
-            colours,
+            self._mapped_colours_of(product),
             placement,
             oversized,
         )
@@ -159,17 +138,46 @@ class DefinitionManager:
             )
             labels = label_grid_lines(product, lines)
         definitions = self._add_definitions(curves, labels)
-        self._definitions_by_geometry[cache_key] = definitions
+        self._definitions_by_geometry[
+            self._curve_cache_key(drawing, product, placement)
+        ] = definitions
         return definitions
 
-    def _drawing(
-        self, geometry: Triangulation | CurveDrawing
-    ) -> tuple[float, list[int]]:
-        key = cast(str, geometry.id)
-        if key not in self._drawings:
-            drawn = sorted(set(geometry.edges_item_ids))
-            self._drawings[key] = (drawing_reach(geometry), drawn)
-        return self._drawings[key]
+    def known_curve_definitions(
+        self, geometry_id: str, product: entity_instance, placement: list[float]
+    ) -> list[BundleDefinition] | None:
+        """What an earlier product with this geometry made, if it holds here too."""
+        drawing = self._drawings.get(geometry_id)
+        if drawing is None:
+            return None
+        return self._definitions_by_geometry.get(
+            self._curve_cache_key(drawing, product, placement)
+        )
+
+    def _curve_cache_key(
+        self, drawing: _Drawing, product: entity_instance, placement: list[float]
+    ) -> str:
+        if product.is_a("IfcGrid") or not keeps_every_line(drawing.reach, placement):
+            return f"crv:{drawing.key}:{product.id()}"
+        # Only the colours can still differ between the products that share it.
+        colours = self._mapped_colours_of(product)
+        shades = [colours.get(curve) for curve in drawing.curves] if colours else []
+        return f"crv:{drawing.key}:shared:{shades if any(shades) else ''}"
+
+    def _drawing(self, geometry: Triangulation | CurveDrawing) -> _Drawing:
+        geometry_id = cast(str, geometry.id)
+        drawing = self._drawings.get(geometry_id)
+        if drawing is None:
+            drawing = self._drawings_by_content.setdefault(
+                drawing_content_key(geometry),
+                _Drawing(
+                    geometry_id,
+                    drawing_reach(geometry),
+                    sorted(set(geometry.edges_item_ids)),
+                ),
+            )
+            self._drawings[geometry_id] = drawing
+        return drawing
 
     def _mapped_colours_of(self, product: entity_instance) -> dict[int, int | None]:
         """Kept for the last product, whose curves can come one at a time."""

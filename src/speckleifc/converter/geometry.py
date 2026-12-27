@@ -7,7 +7,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import math
-from collections import defaultdict
+import struct
 from collections.abc import Sequence
 from dataclasses import dataclass
 from functools import lru_cache
@@ -65,67 +65,76 @@ def geometry_to_speckle(geometry: Triangulation) -> list[tuple[Mesh, RenderMater
     A style with no faces yields a zero-vertex mesh — callers skip those.
     """
     materials = cast(Sequence[style], geometry.materials)
-    MESH_COUNT = max(len(materials), 1)
-
-    material_ids = cast(Sequence[int], geometry.material_ids)
-    faces = cast(Sequence[int], geometry.faces)
-    verts = cast(Sequence[float], geometry.verts)
-    normals = cast(Sequence[float], geometry.normals)
-
-    FACE_COUNT = len(material_ids)
-
-    if len(faces) != FACE_COUNT * 3 or FACE_COUNT == 0:
+    corners, vertices, normals, material_ids = _solid_arrays(geometry)
+    if corners.size != material_ids.size * 3 or material_ids.size == 0:
         # Not really expected, but occasionally some meshes fail to triangulate
         return []
 
-    mapped_meshes = _pre_alloc_mesh_lists(geometry, material_ids, MESH_COUNT)
-
-    mapped_faces_pointers = [0] * MESH_COUNT
-    mapped_vertices_pointers = [0] * MESH_COUNT
-    mapped_index_counters = [0] * MESH_COUNT
-
-    i = 0
-    face_index = 0
-    while i < FACE_COUNT:
-        mesh_index = material_ids[i]
-        mesh: Mesh = mapped_meshes[mesh_index]
-
-        face_ptr = mapped_faces_pointers[mesh_index]
-        vert_ptr = mapped_vertices_pointers[mesh_index]
-
-        # Add triangle
-        mesh.faces[face_ptr] = 3
-        for j in range(3):
-            # Add vert
-            mesh.faces[face_ptr + 1 + j] = mapped_index_counters[mesh_index] + j
-            vert_index = faces[face_index + j] * 3
-            mapped_vert_offset = vert_ptr + (j * 3)
-
-            mesh.vertices[mapped_vert_offset] = verts[vert_index]
-            mesh.vertices[mapped_vert_offset + 1] = verts[vert_index + 1]
-            mesh.vertices[mapped_vert_offset + 2] = verts[vert_index + 2]
-
-            mesh.vertexNormals[mapped_vert_offset] = normals[vert_index]
-            mesh.vertexNormals[mapped_vert_offset + 1] = normals[vert_index + 1]
-            mesh.vertexNormals[mapped_vert_offset + 2] = normals[vert_index + 2]
-
-        i += 1
-        face_index += 3  # number of items in the faces list we just jumped over
-
-        mapped_index_counters[mesh_index] += (
-            3  # number of verts we just added to the mesh.vertices i.e. the next index
+    app_id = cast(str, geometry.id)
+    triangles = corners.reshape(-1, 3)
+    result = []
+    for i in range(max(len(materials), 1)):
+        used = triangles[material_ids == i].reshape(-1)
+        # Each triangle has its own three vertices, after the 3 that counts them.
+        faces = np.full((used.size // 3, 4), 3)
+        faces[:, 1:] = np.arange(used.size).reshape(-1, 3)
+        mesh = Mesh(
+            units="m",
+            vertices=vertices[used].reshape(-1).tolist(),
+            vertexNormals=normals[used].reshape(-1).tolist(),
+            faces=faces.reshape(-1).tolist(),
+            applicationId=f"{app_id}_mat{i}",
         )
-        mapped_faces_pointers[mesh_index] += (
-            4  # number of item's we've just added to the mesh.faces list
-        )
-        mapped_vertices_pointers[mesh_index] += (
-            9  # number of item's we've just added to the mesh.vertices list
-        )
+        result.append((mesh, _material_to_speckle(materials[i])))
+    return result
 
-    return [
-        (mesh, _material_to_speckle(materials[i]))
-        for i, mesh in enumerate(mapped_meshes)
-    ]
+
+def solid_content_key(geometry: Triangulation) -> bytes:
+    """The same for two triangulations that give the same meshes and materials. Read
+    before any mesh is built, as most solids of a large file can be copies."""
+    corners, vertices, normals, material_ids = _solid_arrays(geometry)
+    used, renumbered = np.unique(material_ids, return_inverse=True)
+    materials = cast(Sequence[style], geometry.materials)
+    return _digest(
+        [corners, vertices, normals, renumbered], [materials[i] for i in used.tolist()]
+    )
+
+
+def drawing_content_key(geometry: Triangulation | CurveDrawing) -> bytes:
+    """The same for two drawings of the same curves in the same place and style.
+    IfcOpenShell gives a styled map another geometry id for each product."""
+    ids = (geometry.edges, geometry.edges_item_ids, geometry.material_ids)
+    return _digest(
+        [np.array(geometry.verts, dtype=float), *(np.array(i, dtype=int) for i in ids)],
+        cast(Sequence[style], geometry.materials),
+    )
+
+
+def _digest(arrays: list[np.ndarray], materials: Sequence[style]) -> bytes:
+    """Lengths come first, so two different inputs cannot hash as the same bytes."""
+    digest = hashlib.sha256()
+    for array in arrays:
+        digest.update(struct.pack("<Q", array.size))
+        digest.update(array.tobytes())
+    for material in map(_material_to_speckle, materials):
+        name = (material.name or "").encode()
+        digest.update(
+            struct.pack("<Iqd", len(name), material.diffuse, material.opacity)
+        )
+        digest.update(name)
+    return digest.digest()
+
+
+def _solid_arrays(
+    geometry: Triangulation,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Corner indices, vertices, normals and the material id of each triangle"""
+    return (
+        np.frombuffer(geometry.faces_buffer, dtype=np.int32),
+        np.frombuffer(geometry.verts_buffer).reshape(-1, 3),
+        np.frombuffer(geometry.normals_buffer).reshape(-1, 3),
+        np.frombuffer(geometry.material_ids_buffer, dtype=np.int32),
+    )
 
 
 def curves_to_speckle(
@@ -441,34 +450,6 @@ def _color_to_argb(colour: colour) -> int:
     b_int = max(0, min(255, int(round(colour.b() * 255))))
 
     return (a_int << 24) | (r_int << 16) | (g_int << 8) | b_int
-
-
-def _pre_alloc_mesh_lists(
-    geometry: Triangulation, material_ids: Sequence[int], MESH_COUNT: int
-) -> list[Mesh]:
-    """
-    This is a performance optimisation to pre-size the lists
-    since we're expecting potential hundreds of thousands of verts in a single model
-    This is very much in the hot path, so worth the extra bit of convoluted logic
-    """
-    appId = cast(str, geometry.id)
-
-    material_face_counts = defaultdict(int)
-    for mat_id in material_ids:
-        material_face_counts[mat_id] += 1
-
-    meshes = []
-    for mat_id in range(MESH_COUNT):
-        face_count = material_face_counts.get(mat_id, 0)
-        mesh = Mesh(
-            units="m",
-            vertices=[-1] * (face_count * 9),
-            vertexNormals=[-1] * (face_count * 9),
-            faces=[-1] * (face_count * 4),  # 1 marker + 3 vertex indices
-            applicationId=f"{appId}_mat{mat_id}",
-        )
-        meshes.append(mesh)
-    return meshes
 
 
 def transposed(matrix: Any) -> list[float]:

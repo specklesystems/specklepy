@@ -14,8 +14,6 @@ from __future__ import annotations
 import importlib.metadata
 import logging
 import time
-from collections import defaultdict
-from functools import lru_cache
 from typing import cast
 
 import numpy as np
@@ -24,7 +22,12 @@ from ifcopenshell.geom import file
 from ifcopenshell.ifcopenshell_wrapper import Triangulation, TriangulationElement
 
 from speckleifc.converter import relation
-from speckleifc.converter.geometry import CurveDrawing, placed_curve, transposed
+from speckleifc.converter.geometry import (
+    CurveDrawing,
+    keeps_every_line,
+    placed_curve,
+    transposed,
+)
 from speckleifc.converter.items import (
     ItemReader,
     mapped_representation,
@@ -40,7 +43,13 @@ from speckleifc.converter.node import (
     SystemManager,
 )
 from speckleifc.converter.object import Placement, convert_object, product_parent_of
-from speckleifc.converter.points import POINT_ITEMS, point_geometries, within_limit
+from speckleifc.converter.points import (
+    POINT_ITEMS,
+    point_geometry,
+    point_items,
+    point_reach,
+    within_limit,
+)
 from speckleifc.ifc_geometry_processing import (
     all_contexts,
     contexts_for_3d_representations,
@@ -56,6 +65,7 @@ from speckleifc.property_extraction import ExportHints
 from specklepy.bundle.builder import (
     BundleBuilder,
     BundleContainer,
+    BundleDefinition,
     BundleFiles,
     BundleObject,
 )
@@ -126,9 +136,12 @@ class ImportJob:
 
         self._names: dict[int, set[int]] = {}
         self._curves_without_shape: set[int] = set()
-        # Products that share a map ask for the same curves in the same places. The
-        # size covers a large drawing and keeps long curves from filling the memory.
-        self._placed_curve = lru_cache(maxsize=512)(self._shape_placed_curve)
+        self._placed_curves: dict[tuple[int, bytes], str] = {}
+        """step id and place in the product → geometry id"""
+        self._shared_points: dict[
+            tuple[int, bytes], tuple[float, list[BundleDefinition]]
+        ] = {}
+        """step id and place in the product → reach and definitions"""
         self.geometries_count = 0
         self.curve_geometries_count = 0
         self.geometries_used = 0
@@ -281,15 +294,38 @@ class ImportJob:
         self, product: entity_instance, reader: ItemReader, has_mesh: bool
     ) -> int:
         """Returns how many points are too far away to store."""
-        geometries = point_geometries(product, reader, has_mesh)
-        if not geometries:
+        items = point_items(product, reader, has_mesh)
+        if not items:
             return 0
-        transform = self._transform_of(product)
-        geometries, left_out = within_limit(geometries, transform)
-        if geometries:
-            definitions = self._definitions.point_definitions_for(geometries)
-            self._store_placement(product.id(), transform, definitions)
-        return left_out
+        placement = self._transform_of(product)
+        found: list[BundleDefinition] = []
+        total_left_out = 0
+        for n, (item, transform) in enumerate(items):
+            place = (item.id(), transform.tobytes())
+            reach, definitions = self._shared_points.get(place, (None, []))
+            if reach is None or not keeps_every_line(reach, transposed(placement)):
+                geometry = point_geometry(item, transform, reader.unit_scale)
+                if geometry is None:
+                    continue
+                reach = point_reach(geometry)
+                shared = keeps_every_line(reach, transposed(placement))
+                geometry, left_out = within_limit(geometry, placement)
+                total_left_out += left_out
+                if geometry is None:
+                    continue
+                # Not the GlobalId, which a malformed file can give to two products.
+                geometry.applicationId = (
+                    f"{item.id()}_pts{len(self._shared_points)}"
+                    if shared
+                    else f"{product.id()}_pt{n}"
+                )
+                definitions = self._definitions.point_definitions_for([geometry])
+                if shared:
+                    self._shared_points[place] = (reach, definitions)
+            found.extend(definitions)
+        if found:
+            self._store_placement(product.id(), placement, found)
+        return total_left_out
 
     def _transform_of(self, product: entity_instance) -> list[float]:
         existing = self._placements.get(product.id())
@@ -348,7 +384,9 @@ class ImportJob:
     ) -> None:
         if not products or not context_ids:
             return
-        shown: defaultdict[tuple[int, int], set[int]] = defaultdict(set)
+        shown: dict[tuple[int, int], frozenset[int]] = {}
+        # Products that share a drawing show the same ids, kept here only once.
+        same: dict[frozenset[int], frozenset[int]] = {}
         iterator = create_curve_iterator(self.ifc_file, products, context_ids)
         if iterator.initialize():
             while True:
@@ -357,7 +395,9 @@ class ImportJob:
                 geometry = cast(Triangulation, shape.geometry)
                 # A geometry id starts with the id of its representation.
                 representation_id = int(cast(str, geometry.id).split("-")[0])
-                shown[step_id, representation_id].update(geometry.edges_item_ids)
+                ids = frozenset(geometry.edges_item_ids)
+                ids |= shown.get((step_id, representation_id), frozenset())
+                shown[step_id, representation_id] = same.setdefault(ids, ids)
                 self._store_curves(
                     self.ifc_file.by_id(step_id),
                     geometry,
@@ -378,7 +418,7 @@ class ImportJob:
         self,
         product: entity_instance,
         reader: ItemReader,
-        shown: dict[tuple[int, int], set[int]],
+        shown: dict[tuple[int, int], frozenset[int]],
         context_ids: list[int],
     ) -> None:
         """IfcOpenShell leaves out a full IfcCircle, and every line of a set that
@@ -390,28 +430,42 @@ class ImportJob:
                 continue
             already: set[int] = set()
             for name in _representation_names(representation, self._names):
-                already |= shown.get((product.id(), name), set())
+                already |= shown.get((product.id(), name), frozenset())
             if reader.ids_in(representation.Items) <= already:
                 continue
             for item, transform in reader.read(representation.Items):
                 if item.is_a("IfcLine") or _reported_id(item) in already:
                     continue
-                curve = self._placed_curve(item.id(), transform.tobytes())
-                if curve is None:
-                    self._curves_without_shape.add(item.id())
+                if item.id() in self._curves_without_shape:
                     continue
-                self._store_curves(product, curve, self._transform_of(product))
+                self._store_refused_curve(product, item, transform)
 
-    def _shape_placed_curve(
-        self, item_id: int, transform: bytes
-    ) -> CurveDrawing | None:
+    def _store_refused_curve(
+        self, product: entity_instance, item: entity_instance, transform: np.ndarray
+    ) -> None:
+        placement = self._transform_of(product)
+        # Products that share a map ask for the same curves in the same places.
+        place = (item.id(), transform.tobytes())
+        geometry_id = self._placed_curves.get(place)
+        if geometry_id is not None:
+            definitions = self._definitions.known_curve_definitions(
+                geometry_id, product, transposed(placement)
+            )
+            if definitions is not None:
+                self.curve_geometries_count += 1
+                if definitions:
+                    self._store_placement(product.id(), placement, definitions)
+                return
         try:
-            shape = create_curve_item_shape(self.ifc_file.by_id(item_id))
+            shape = create_curve_item_shape(item)
         except Exception:
-            return None
-        if not shape.edges:
-            return None
-        return placed_curve(shape, np.frombuffer(transform).reshape(4, 4))
+            shape = None
+        if shape is None or not shape.edges:
+            self._curves_without_shape.add(item.id())
+            return
+        curve = placed_curve(shape, transform)
+        self._placed_curves[place] = curve.id
+        self._store_curves(product, curve, placement)
 
     def _store_curves(
         self,
