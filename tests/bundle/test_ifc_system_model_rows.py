@@ -80,6 +80,7 @@ def test_a_named_system_stores_its_source_name_class_and_predefined_type(tmp_pat
     assert rows[f"ifc.system.{container_id}.name"] == "HVAC Supply"
     assert rows[f"ifc.system.{container_id}.class"] == "IfcDistributionSystem"
     assert rows[f"ifc.system.{container_id}.predefinedType"] == "AIRCONDITIONING"
+    assert f"ifc.system.{container_id}.objectType" not in rows
     assert set(rows) == {
         f"ifc.system.{container_id}.name",
         f"ifc.system.{container_id}.class",
@@ -100,6 +101,21 @@ def test_a_system_with_no_name_writes_no_name_row(tmp_path):
     assert f"ifc.system.{container_id}.name" not in rows
     assert rows[f"ifc.system.{container_id}.class"] == "IfcDistributionSystem"
     assert rows[f"ifc.system.{container_id}.predefinedType"] == "AIRCONDITIONING"
+
+
+def test_a_system_stores_object_type_when_the_source_has_one(tmp_path):
+    ifc_file = open_ifc(str(FIXTURE))
+    system = ifc_file.by_guid(SYSTEM_GUID)
+    system.PredefinedType = "USERDEFINED"
+    system.ObjectType = "Supply air"
+
+    _import_with_limit(ImportJob(ifc_file, str(tmp_path), "object", _NoProgress()))
+
+    container_id, _display, _subtype = _system_container(tmp_path, "object")
+    rows = _model_rows(tmp_path, "object")
+
+    assert rows[f"ifc.system.{container_id}.predefinedType"] == "USERDEFINED"
+    assert rows[f"ifc.system.{container_id}.objectType"] == "Supply air"
 
 
 def test_a_system_with_no_predefined_type_writes_no_predefined_type_row(tmp_path):

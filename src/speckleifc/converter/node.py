@@ -258,6 +258,9 @@ class SystemManager:
         predefined = getattr(group, "PredefinedType", None)
         if predefined:
             self._builder.add_model_property(f"{prefix}.predefinedType", predefined)
+        object_type = getattr(group, "ObjectType", None)
+        if object_type:
+            self._builder.add_model_property(f"{prefix}.objectType", object_type)
 
 
 class GroupManager:
