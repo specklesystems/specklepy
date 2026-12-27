@@ -14,8 +14,8 @@ api = pytest.importorskip("ifcopenshell.api")
 from speckleifc.ifc_geometry_processing import open_ifc  # noqa: E402
 from speckleifc.importer import ImportJob  # noqa: E402
 from specklepy.bundle.sgeo import decode  # noqa: E402
-from specklepy.bundle.spec import NodeKind, Rel  # noqa: E402
-from specklepy.objects.geometry import Polyline  # noqa: E402
+from specklepy.bundle.spec import Rel  # noqa: E402
+from specklepy.objects.geometry import Point, PointCloud, Polyline  # noqa: E402
 
 FIXTURE = Path(__file__).parent / "fixtures" / "cube_with_distribution_system.ifc"
 CUBE_GUID = "18CFESN5fCsuplarC$2Ulg"
@@ -143,24 +143,19 @@ class _Model:
         ).fetchall()
         return [(kind, bytes(content), name) for kind, content, name in rows]
 
-    def colours(self, guid: str) -> list[int]:
-        rows = duckdb.sql(
+    def instance_transform(self, guid: str) -> list[float]:
+        row = duckdb.sql(
             f"""
-            SELECT mat.argb
+            SELECT n.transform
             FROM {self._table("eav.objects")} o
             JOIN {self._table("envelope.relations")} i
               ON i.src = o.object_index AND i.rel = {int(Rel.DISPLAY_INSTANCE)}
             JOIN {self._table("envelope.nodes")} n ON n.id = i.dst
-            JOIN {self._table("envelope.relations")} drel
-              ON drel.src = n.def_ref AND drel.rel = {int(Rel.DEFINES)}
-            JOIN {self._table("envelope.relations")} hm
-              ON hm.src = drel.dst AND hm.rel = {int(Rel.HAS_MATERIAL)}
-            JOIN {self._table("envelope.nodes")} mat ON mat.id = hm.dst
-            WHERE o.application_id = '{guid}' AND mat.kind = {int(NodeKind.MATERIAL)}
-            ORDER BY i.ord
+            WHERE o.application_id = '{guid}'
             """
         ).fetchall()
-        return [int(argb) for (argb,) in rows]
+        assert row and row[0][0]
+        return [float(v) for v in str(row[0][0]).split(",")]
 
 
 def _lines_only_project():
@@ -204,6 +199,19 @@ def _polylines(model: _Model, guid: str) -> list[Polyline]:
     for kind, content, _name in model.displayed(guid):
         if kind == "polyline":
             found.append(decode(content))
+    return found
+
+
+def _points(model: _Model, guid: str) -> list[tuple[float, float, float]]:
+    found: list[tuple[float, float, float]] = []
+    for kind, content, _name in model.displayed(guid):
+        if kind != "points":
+            continue
+        geometry = decode(content)
+        if isinstance(geometry, Point):
+            found.append((geometry.x, geometry.y, geometry.z))
+        elif isinstance(geometry, PointCloud):
+            found.extend((p.x, p.y, p.z) for p in geometry.points)
     return found
 
 
@@ -544,3 +552,175 @@ def test_a_grid_whose_only_axis_is_a_circle_keeps_its_name(model):
     assert len(labels) == 1
     assert labels[0].startswith("Grid axis 1 of V (")
     assert labels[0].endswith(" - C")
+
+
+def test_an_annotation_cartesian_point_is_shown(model):
+    point = model.point(1000, 2000, 3000)
+    annotation = model.product(
+        "IfcAnnotation",
+        [model.representation("Annotation", "Point", [point])],
+    )
+    model.run()
+
+    assert _points(model, annotation.GlobalId) == [
+        (pytest.approx(1.0), pytest.approx(2.0), pytest.approx(3.0))
+    ]
+
+
+def test_an_annotation_point_list_is_shown(model):
+    cloud = model.f.create_entity(
+        "IfcCartesianPointList3D",
+        CoordList=[(0.0, 0.0, 0.0), (1000.0, 0.0, 0.0), (0.0, 2000.0, 0.0)],
+    )
+    annotation = model.product(
+        "IfcAnnotation",
+        [model.representation("Annotation", "PointCloud", [cloud])],
+    )
+    model.run()
+
+    assert _points(model, annotation.GlobalId) == [
+        (pytest.approx(0.0), pytest.approx(0.0), pytest.approx(0.0)),
+        (pytest.approx(1.0), pytest.approx(0.0), pytest.approx(0.0)),
+        (pytest.approx(0.0), pytest.approx(2.0), pytest.approx(0.0)),
+    ]
+
+
+def test_a_file_that_holds_only_points_imports(tmp_path):
+    model = _Model(tmp_path, fixture=False)
+    annotation = model.product(
+        "IfcAnnotation",
+        [model.representation("Annotation", "Point", [model.point(1, 2, 3)])],
+    )
+    model.run()
+
+    assert _points(model, annotation.GlobalId) == [
+        (pytest.approx(1.0), pytest.approx(2.0), pytest.approx(3.0))
+    ]
+
+
+def test_a_beam_centre_of_gravity_point_is_left_out(model):
+    cube = model.f.by_guid(CUBE_GUID)
+    body = cube.Representation.Representations[0]
+    beam = model.product(
+        "IfcBeam",
+        [body, model.representation("CoG", "Point", [model.point(500, 500, 500)])],
+    )
+    model.run()
+
+    kinds = [kind for kind, _content, _name in model.displayed(beam.GlobalId)]
+    assert "points" not in kinds
+    assert "mesh" in kinds
+
+
+def test_a_beam_with_only_a_centre_of_gravity_point_shows_nothing(model):
+    beam = model.product(
+        "IfcBeam",
+        [model.representation("CoG", "Point", [model.point(500, 500, 500)])],
+    )
+    model.run()
+
+    assert model.displayed(beam.GlobalId) == []
+
+
+def test_a_beam_reference_point_is_left_out(model):
+    beam = model.product(
+        "IfcBeam",
+        [model.representation("Reference", "Point", [model.point(100, 0, 0)])],
+    )
+    model.run()
+
+    assert model.displayed(beam.GlobalId) == []
+
+
+def test_a_beam_standard_case_reference_point_is_left_out(model):
+    beam = model.product(
+        "IfcBeamStandardCase",
+        [model.representation("Reference", "Point", [model.point(100, 0, 0)])],
+    )
+    model.run()
+
+    assert model.displayed(beam.GlobalId) == []
+
+
+def test_an_annotation_reference_point_is_shown(model):
+    annotation = model.product(
+        "IfcAnnotation",
+        [model.representation("Reference", "Point", [model.point(1000, 2000, 3000)])],
+    )
+    model.run()
+
+    assert _points(model, annotation.GlobalId) == [
+        (pytest.approx(1.0), pytest.approx(2.0), pytest.approx(3.0))
+    ]
+
+
+def test_a_proxy_keeps_a_reference_point_beside_its_mesh(model):
+    cube = model.f.by_guid(CUBE_GUID)
+    body = cube.Representation.Representations[0]
+    proxy = model.product(
+        "IfcBuildingElementProxy",
+        [body, model.representation("Reference", "Point", [model.point(500, 500, 0)])],
+    )
+    model.run()
+
+    kinds = [kind for kind, _content, _name in model.displayed(proxy.GlobalId)]
+    assert "mesh" in kinds
+    assert _points(model, proxy.GlobalId) == [
+        (pytest.approx(0.5), pytest.approx(0.5), pytest.approx(0.0))
+    ]
+
+
+def test_an_annotation_keeps_its_point_and_leaves_line_and_text_out(model):
+    text = model.f.create_entity(
+        "IfcTextLiteral",
+        Literal="note",
+        Placement=model.f.create_entity(
+            "IfcAxis2Placement3D", Location=model.point(0.0, 0.0, 0.0)
+        ),
+        Path="RIGHT",
+    )
+    annotation = model.product(
+        "IfcAnnotation",
+        [
+            model.representation(
+                "Annotation",
+                "Annotation2D",
+                [
+                    model.polyline((0, 0, 0), (1000, 0, 0)),
+                    text,
+                    model.point(1000, 2000, 3000),
+                ],
+            )
+        ],
+    )
+    model.run()
+
+    kinds = [kind for kind, _content, _name in model.displayed(annotation.GlobalId)]
+    assert kinds == ["points"]
+    assert _points(model, annotation.GlobalId) == [
+        (pytest.approx(1.0), pytest.approx(2.0), pytest.approx(3.0))
+    ]
+
+
+def test_a_placed_point_keeps_its_placement(model):
+    annotation = model.product(
+        "IfcAnnotation",
+        [model.representation("Annotation", "Point", [model.point(1000, 0, 0)])],
+    )
+    matrix = np.eye(4)
+    matrix[0, 3] = 4.0
+    api.run(
+        "geometry.edit_object_placement",
+        model.f,
+        product=annotation,
+        matrix=matrix,
+    )
+    model.run()
+
+    assert _points(model, annotation.GlobalId) == [
+        (pytest.approx(1.0), pytest.approx(0.0), pytest.approx(0.0))
+    ]
+    transform = model.instance_transform(annotation.GlobalId)
+    assert transform[3] == pytest.approx(4.0)
+
+

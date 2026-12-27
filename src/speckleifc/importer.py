@@ -31,6 +31,11 @@ from speckleifc.converter.node import (
     SystemManager,
 )
 from speckleifc.converter.object import Placement, convert_object, product_parent_of
+from speckleifc.converter.points import (
+    file_unit_scale,
+    product_placement_metres,
+    product_point_geometries,
+)
 from speckleifc.ifc_geometry_processing import (
     contexts_for_3d_representations,
     create_curve_iterator,
@@ -201,8 +206,39 @@ class ImportJob:
 
         # ENG-12367: a file of lines has no 3D iterator yield.
         self._pre_process_curves(with_mesh)
+        self._pre_process_points()
         if not found_3d and not self._placements:
             raise SpeckleException("Failed to find any geometry in file")
+
+    def _pre_process_points(self) -> None:
+        # ENG-12372: IfcOpenShell does not shape IfcCartesianPoint items.
+        # Annotations keep their points; their lines and text stay out.
+        unit_scale = file_unit_scale(self.ifc_file)
+        for product in self.ifc_file.by_type("IfcProduct"):
+            if (
+                product.Representation is None
+                or product.GlobalId is None
+                or product.is_a("IfcFeatureElement")
+            ):
+                continue
+            geometries = product_point_geometries(product, unit_scale)
+            if not geometries:
+                continue
+            try:
+                definitions = self._definitions.point_definitions_for(geometries)
+            except Exception as ex:
+                raise SpeckleException(
+                    f"Failed to convert point geometry with id: {product.id()}"
+                ) from ex
+            if not definitions:
+                continue
+            existing = self._placements.get(product.id())
+            transform = (
+                existing[0]
+                if existing is not None
+                else product_placement_metres(product, unit_scale)
+            )
+            self._store_placement(product.id(), transform, definitions)
 
     def _pre_process_curves(self, with_mesh: set[int]) -> None:
         # ENG-11487: curves only for products with no solid representation, as a

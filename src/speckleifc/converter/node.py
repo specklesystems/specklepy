@@ -20,6 +20,7 @@ from speckleifc.converter.geometry import (
     geometry_to_speckle,
 )
 from speckleifc.converter.grid import label_grid_lines
+from speckleifc.converter.points import default_point_material
 from specklepy.bundle import sgeo
 from specklepy.bundle.builder import (
     BundleBuilder,
@@ -29,7 +30,7 @@ from specklepy.bundle.builder import (
     BundleObject,
 )
 from specklepy.bundle.spec import Level, Material
-from specklepy.objects.geometry import Mesh
+from specklepy.objects.geometry import Mesh, Point, PointCloud
 from specklepy.objects.other import RenderMaterial
 
 logger = logging.getLogger(__name__)
@@ -136,6 +137,12 @@ class DefinitionManager:
         definitions = self._add_definitions(curves, labels)
         self._definitions_by_geometry[f"crv:{key}"] = definitions
         return definitions
+
+    def point_definitions_for(
+        self, geometries: list[Point | PointCloud]
+    ) -> list[BundleDefinition]:
+        material = default_point_material()
+        return self._add_definitions([(geometry, material) for geometry in geometries])
 
     def _add_definitions(
         self,
