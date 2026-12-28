@@ -17,7 +17,11 @@ from speckleifc.converter.geometry import (  # noqa: E402
     drawing_reach,
     keeps_every_line,
 )
-from speckleifc.ifc_geometry_processing import open_ifc  # noqa: E402
+from speckleifc.converter.items import ItemReader  # noqa: E402
+from speckleifc.ifc_geometry_processing import (  # noqa: E402
+    create_curve_item_shape,
+    open_ifc,
+)
 from speckleifc.importer import ImportJob  # noqa: E402
 from specklepy.bundle.sgeo import decode  # noqa: E402
 from specklepy.bundle.spec import NodeKind, Rel  # noqa: E402
@@ -1024,18 +1028,30 @@ def _place_at(model: _Model, product, x: float) -> None:
     )
 
 
+def _record_lines(monkeypatch) -> list[Polyline]:
+    built = []
+
+    def make(**kwargs):
+        built.append(Polyline(**kwargs))
+        return built[-1]
+
+    monkeypatch.setattr("speckleifc.converter.geometry.Polyline", make)
+    return built
+
+
 @pytest.mark.parametrize("easting", [0.0, 6.05e10])
 @pytest.mark.parametrize("beside", ["nothing", "circle"])
 def test_products_that_share_a_drawing_build_its_lines_once(
     model, beside, easting, monkeypatch
 ):
-    built = []
+    built = _record_lines(monkeypatch)
+    shaped = []
 
-    def count(**kwargs):
-        built.append(kwargs["applicationId"])
-        return Polyline(**kwargs)
+    def shape(item):
+        shaped.append(item.id())
+        return create_curve_item_shape(item)
 
-    monkeypatch.setattr("speckleifc.converter.geometry.Polyline", count)
+    monkeypatch.setattr("speckleifc.importer.create_curve_item_shape", shape)
     items = [model.polyline((0, i, 0), (1000, i, 0)) for i in range(3)]
     if beside == "circle":
         items.append(model.circle())
@@ -1046,7 +1062,136 @@ def test_products_that_share_a_drawing_build_its_lines_once(
     model.run()
 
     assert len(built) == len(items)
+    assert len(shaped) == len(set(shaped)) == (beside == "circle")
     assert [len(_polylines(model, p.GlobalId)) for p in products] == [len(items)] * 5
+
+
+def test_products_that_colour_a_shared_drawing_build_each_colour_once(
+    model, monkeypatch
+):
+    built = _record_lines(monkeypatch)
+    source = _map_of(model, [model.polyline((0, 0, 0), (1000, 0, 0))])
+    red, blue = (1.0, 0.0, 0.0), (0.0, 0.0, 1.0)
+    products = [
+        _mapped_curve_product(model, source, rgb) for rgb in (red, blue, red, blue)
+    ]
+    model.run()
+
+    assert len(built) == 2
+    colours = [model.colours(p.GlobalId)[0] & 0xFFFFFFFF for p in products]
+    assert colours == [0xFFFF0000, 0xFF0000FF] * 2
+
+
+def _cloud(model: _Model, *points: tuple[float, float, float]):
+    return model.f.create_entity("IfcCartesianPointList3D", CoordList=points)
+
+
+def test_products_that_share_points_store_them_once(model):
+    source = _map_of(model, [_cloud(model, (1000.0, 0.0, 0.0), (2000.0, 0.0, 0.0))])
+    products = [_product_of_map(model, source) for _ in range(4)]
+    products[1].Representation.Representations[0].Items[
+        0
+    ].MappingTarget.LocalOrigin = model.point(5000, 0, 0)
+    model.run()
+
+    names = [model.displayed(p.GlobalId)[0][2] for p in products]
+    assert names[0] == names[2] == names[3] != names[1]
+    first, moved = (
+        [(1.0, 0.0, 0.0), (2.0, 0.0, 0.0)],
+        [(6.0, 0.0, 0.0), (7.0, 0.0, 0.0)],
+    )
+    shown = [_points(model, p.GlobalId) for p in products]
+    assert shown == [first, moved, first, first]
+
+
+def test_shared_points_are_left_out_only_where_they_are_too_far(model):
+    source = _map_of(model, [_cloud(model, (0.0, 0.0, 0.0), (6e10, 0.0, 0.0))])
+    near, far, again = (_product_of_map(model, source) for _ in range(3))
+    _place_at(model, far, 5e10)
+    model.run()
+
+    shown = [len(_points(model, p.GlobalId)) for p in (near, far, again)]
+    assert shown == [2, 1, 2]
+
+
+def test_a_map_that_cannot_be_read_costs_its_users_no_other_curve(model, caplog):
+    line = model.polyline((0, 0, 0), (1000, 0, 0))
+    broken = _map_of(model, [model.f.create_entity("IfcGeometricSet", Elements=[line])])
+    products = [_product_of_map(model, broken) for _ in range(2)]
+    mapped_ids = []
+    for product in products:
+        shape = product.Representation.Representations[0]
+        mapped_ids.append(shape.Items[0].id())
+        shape.Items = [model.circle(), *shape.Items]
+    rows, count = re.subn(
+        rf"IFCGEOMETRICSET\(\(#{line.id()}\)\)",
+        "IFCGEOMETRICSET((5))",
+        model.f.to_string(),
+    )
+    assert count == 1
+    model.f = ifcopenshell.file.from_string(rows)
+    with caplog.at_level("WARNING"):
+        model.run()
+
+    assert [len(_polylines(model, p.GlobalId)) for p in products] == [1, 1]
+    for mapped_id in mapped_ids:
+        assert f"Left out mapped item #{mapped_id}" in caplog.text
+
+
+def test_a_product_with_an_unreadable_point_stores_none_of_them(model):
+    good, bad = model.point(1000, 0, 0), model.point(2000, 0, 0)
+    product = model.product(
+        "IfcBuildingElementProxy",
+        [model.representation("Body", "Curve3D", [good, bad])],
+    )
+    rows, count = re.subn(
+        rf"#{bad.id()}=IFCCARTESIANPOINT\(.*\);",
+        f"#{bad.id()}=IFCCARTESIANPOINT((1.,2.,3.,4.,5.));",
+        model.f.to_string(),
+    )
+    assert count == 1
+    model.f = ifcopenshell.file.from_string(rows)
+    model.run()
+
+    assert model.displayed(product.GlobalId) == []
+    stored = duckdb.sql(f"SELECT type FROM {model._table('geometries')}").fetchall()
+    assert ("points",) not in stored
+
+
+def test_an_unreadable_map_is_not_walked_by_each_way_to_it(model, caplog):
+    line = model.polyline((0, 0, 0), (1000, 0, 0))
+    items = [model.f.create_entity("IfcGeometricSet", Elements=[line])]
+    for _ in range(6):
+        target = _operator(model, 3, (0, 0, 0))
+        source = _map_of(model, items)
+        items = [
+            model.f.create_entity(
+                "IfcMappedItem", MappingSource=source, MappingTarget=target
+            )
+            for _ in range(2)
+        ]
+    rows = model.f.to_string().replace(
+        f"IFCGEOMETRICSET((#{line.id()}))", "IFCGEOMETRICSET((5))"
+    )
+    broken = ifcopenshell.file.from_string(rows)
+    reader = ItemReader(broken, "IfcCurve")
+    with caplog.at_level("WARNING"):
+        assert reader.read([broken.by_id(item.id()) for item in items]) == []
+
+    assert len(caplog.records) == 2
+
+
+def test_maps_around_a_map_keep_no_copy_of_its_ids(model):
+    inner = _mapped(
+        model,
+        [model.polyline((0, 0, 0), (1000, 0, 0)) for _ in range(3)],
+        _operator(model, 3, (0, 0, 0)),
+    )
+    outer = _mapped(model, [inner], _operator(model, 3, (0, 0, 0)))
+    reader = ItemReader(model.f, "IfcCurve")
+
+    assert len(reader.ids_in([inner])) == 3
+    assert reader.ids_in([outer]) is reader.ids_in([inner])
 
 
 def test_a_shared_drawing_loses_a_line_only_where_it_is_too_far(model):

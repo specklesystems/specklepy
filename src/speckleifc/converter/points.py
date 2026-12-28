@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 import numpy as np
 from ifcopenshell.entity_instance import entity_instance
 
@@ -41,50 +43,50 @@ def default_point_material() -> RenderMaterial:
     )
 
 
-def point_geometries(
-    product: entity_instance, reader: ItemReader, has_mesh: bool
-) -> list[Point | PointCloud]:
-    """Local-metre Point or PointCloud for each point item of ``product``."""
-    geometries: list[Point | PointCloud] = []
-    for item, transform in _point_items(product, reader, has_mesh):
-        points = _placed_points(item, transform, reader.unit_scale)
-        if not points:
-            continue
-        geometry = (
-            points[0]
-            if item.is_a("IfcCartesianPoint")
-            else PointCloud(points=points, units="m")
-        )
-        # Not the GlobalId, which a malformed file can give to two products.
-        geometry.applicationId = f"{product.id()}_pt{len(geometries)}"
-        geometries.append(geometry)
-    return geometries
+def point_geometry(
+    item: entity_instance, transform: np.ndarray, unit_scale: float
+) -> Point | PointCloud | None:
+    """In metres, in the place that ``transform`` gives the item in its product."""
+    points = _placed_points(item, transform, unit_scale)
+    if not points:
+        return None
+    if item.is_a("IfcCartesianPoint"):
+        return points[0]
+    return PointCloud(points=points, units="m")
+
+
+def point_reach(geometry: Point | PointCloud) -> float:
+    """The largest coordinate, infinite when one is not finite."""
+    local = np.abs(_coordinates(geometry))
+    return float(local.max()) if np.isfinite(local).all() else math.inf
 
 
 def within_limit(
-    geometries: list[Point | PointCloud], placement: list[float]
-) -> tuple[list[Point | PointCloud], int]:
+    geometry: Point | PointCloud, placement: list[float]
+) -> tuple[Point | PointCloud | None, int]:
     """What stands within the limit of the lines, and how many points do not."""
     matrix = np.array(placement, dtype=float).reshape(4, 4)
-    kept: list[Point | PointCloud] = []
-    left_out = 0
-    for geometry in geometries:
-        points = geometry.points if isinstance(geometry, PointCloud) else [geometry]
-        local = np.array([(p.x, p.y, p.z, 1.0) for p in points])
-        with np.errstate(invalid="ignore"):
-            # A comparison with NaN is false, so this drops what is not finite too.
-            near = (np.abs(local @ matrix.T) <= COORD_LIMIT_M).all(axis=1)
-        if near.all():
-            kept.append(geometry)
-            continue
-        left_out += int((~near).sum())
-        if isinstance(geometry, PointCloud) and near.any():
-            geometry.points = [p for p, ok in zip(points, near, strict=True) if ok]
-            kept.append(geometry)
-    return kept, left_out
+    local = _coordinates(geometry)
+    with np.errstate(invalid="ignore"):
+        placed = local @ matrix[:3, :3].T + matrix[:3, 3]
+        # A comparison with NaN is false, so this drops what is not finite too.
+        near = (np.abs(placed) <= COORD_LIMIT_M).all(axis=1)
+    if near.all():
+        return geometry, 0
+    left_out = int((~near).sum())
+    if isinstance(geometry, PointCloud) and near.any():
+        points = geometry.points
+        geometry.points = [p for p, ok in zip(points, near, strict=True) if ok]
+        return geometry, left_out
+    return None, left_out
 
 
-def _point_items(
+def _coordinates(geometry: Point | PointCloud) -> np.ndarray:
+    points = geometry.points if isinstance(geometry, PointCloud) else [geometry]
+    return np.array([(p.x, p.y, p.z) for p in points])
+
+
+def point_items(
     product: entity_instance, reader: ItemReader, has_mesh: bool
 ) -> list[PlacedItem]:
     found: list[PlacedItem] = []
