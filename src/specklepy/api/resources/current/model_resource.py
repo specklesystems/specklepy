@@ -3,6 +3,7 @@ from gql import gql
 from specklepy.api.inputs.model_inputs import (
     CreateModelInput,
     DeleteModelInput,
+    DocumentCreateModelInput,
     ModelVersionsFilter,
     UpdateModelInput,
 )
@@ -12,10 +13,15 @@ from specklepy.api.models.current import (
     ModelPermissionChecks,
     PermissionCheckResult,
 )
+from specklepy.api.models.graphql_base_model import GraphQLBaseModel
 from specklepy.api.resource import ResourceBase
 from specklepy.api.responses import DataResponse
 
 NAME = "model"
+
+
+class _CreatedDocument(GraphQLBaseModel):
+    id: str
 
 
 class ModelResource(ResourceBase):
@@ -248,6 +254,43 @@ class ModelResource(ResourceBase):
         return self.make_request_and_parse_response(
             DataResponse[DataResponse[Model]], request
         ).data.data
+
+    def create_document_model(self, input: DocumentCreateModelInput) -> Model:
+        """
+        Creates a model on servers where models are written through the documents
+        mutations (`projectMutations.documents.createModel`), in place of
+        `modelMutations.create`. A name with slashes places the model under
+        folders, made as needed.
+        """
+        request = gql(
+            """
+            mutation DocumentCreateModel($input: DocumentCreateModelInput!) {
+              data:projectMutations {
+                data:documents {
+                  data:createModel(input: $input) {
+                    id
+                  }
+                }
+              }
+            }
+            """
+        )
+
+        request.variable_values = {
+            "input": input.model_dump(
+                warnings="error", by_alias=True, exclude_none=True
+            ),
+        }
+
+        created = self.make_request_and_parse_response(
+            DataResponse[DataResponse[DataResponse[_CreatedDocument]]], request
+        ).data.data.data
+
+        # The mutation answers with a Document, whose id is the model's id but
+        # whose name is only the last path segment and which has no displayName,
+        # author or previewUrl; the Model is read back to return the same shape
+        # as `create`.
+        return self.get(created.id, input.project_id)
 
     def delete(self, input: DeleteModelInput) -> bool:
         request = gql(

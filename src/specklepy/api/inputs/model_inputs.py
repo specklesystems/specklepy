@@ -9,6 +9,13 @@ class CreateModelInput(GraphQLBaseModel):
     project_id: str
 
 
+class DocumentCreateModelInput(GraphQLBaseModel):
+    project_id: str
+    name: str
+    description: str | None = None
+    parent_id: str | None = None
+
+
 class DeleteModelInput(GraphQLBaseModel):
     id: str
     project_id: str
