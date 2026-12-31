@@ -220,17 +220,23 @@ class LevelManager:
     def __init__(self, builder: BundleBuilder) -> None:
         self._builder = builder
         self.has_levels = False
+        self.storeys_of: defaultdict[
+            int | None, list[tuple[entity_instance, BundleLevel]]
+        ] = defaultdict(list)
+        """step id of the building → its storeys"""
 
-    def get_or_add(self, storey: entity_instance) -> BundleLevel:
+    def get_or_add(self, storey: entity_instance, building: int | None) -> BundleLevel:
         guid = cast(str, storey.GlobalId)
         elevation = getattr(storey, "Elevation", None)
-        return self._builder.get_or_add_level(
+        level = self._builder.get_or_add_level(
             guid,
             Level(
                 elevation=float(elevation) if elevation is not None else 0.0,
                 name=cast(str, storey.Name or guid),
             ),
         )
+        self.storeys_of[building].append((storey, level))
+        return level
 
     def assign(self, obj: BundleObject, level: BundleLevel) -> None:
         obj.level = level

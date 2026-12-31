@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import logging
 import math
+from collections.abc import Collection, Mapping
 from typing import Any
 
 import numpy as np
@@ -22,7 +23,8 @@ from ifcopenshell.util.unit import (
     get_project_unit,
 )
 
-from specklepy.bundle.builder import BundleBuilder
+from speckleifc.converter.items import product_placement
+from specklepy.bundle.builder import BundleBuilder, BundleLevel
 
 logger = logging.getLogger(__name__)
 
@@ -75,6 +77,61 @@ def emit_source_unit(ifc_file: file, builder: BundleBuilder) -> None:
         builder.add_model_property("sourceFile.metresPerUnit", metres, "m")
     else:
         logger.warning("The file has no known length unit")
+
+
+def emit_placed_elevations(
+    storeys_of: Mapping[int | None, list[tuple[entity_instance, BundleLevel]]],
+    builder: BundleBuilder,
+) -> None:
+    """``ifc.level.{K}.placedElevation``: the height of a storey in the stored geometry,
+    in metres. The elevation of its level is measured from the building, wherever that
+    stands, and in the unit of the file (ENG-12650).
+
+    A reader joins K to ``nodes.id`` and uses the value as it is: nothing to add or to
+    convert. Without a row the height is unknown, as in imports from before ENG-12650,
+    and a reader has only the elevation.
+    """
+    for building, storeys in storeys_of.items():
+        heights = {
+            level.k: height
+            for storey, level in storeys
+            if (height := _placed_height(storey)) is not None
+        }
+        elevations = [
+            level.fields.elevation
+            for storey, level in storeys
+            if level.k in heights and storey.Elevation is not None
+        ]
+        # Storeys that were never placed: their elevations are the better source.
+        if _all_equal(heights.values()) and not _all_equal(elevations):
+            logger.warning(
+                "The %d storeys of #%s are all placed at one height, although their "
+                "elevations differ",
+                len(heights),
+                building,
+            )
+            continue
+        for k, height in heights.items():
+            builder.add_model_property(f"ifc.level.{k}.placedElevation", height, "m")
+
+
+def _placed_height(storey: entity_instance) -> float | None:
+    if storey.ObjectPlacement is None:
+        logger.warning("The storey #%d has no placement", storey.id())
+        return None
+    try:
+        return product_placement(storey)[11]
+    except Exception:
+        logger.warning(
+            "Failed to read the placement of storey #%d", storey.id(), exc_info=True
+        )
+        return None
+
+
+def _all_equal(numbers: Collection[float]) -> bool:
+    # Only for the noise of floats: elevations are in the unit of the file here, and a
+    # building that is taken for unplaced by mistake is read as before ENG-12650.
+    return not numbers or max(numbers) - min(numbers) <= 0.001
 
 
 def emit_georeferencing(ifc_file: file, builder: BundleBuilder) -> None:
