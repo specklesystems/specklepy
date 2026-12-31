@@ -124,7 +124,7 @@ class ImportJob:
 
         self._placements: dict[int, Placement] = {}
         """step id → placement, filled by the geometry pre-pass"""
-        self._current_building: int | None = None
+        self._current_building: entity_instance | None = None
         self._current_level = None
         self._current_storey_name: str | None = None
         self._current_room: BundleObject | None = None
@@ -491,7 +491,7 @@ class ImportJob:
     ) -> None:
         previous_building = self._current_building
         if element.is_a("IfcBuilding"):
-            self._current_building = element.id()
+            self._current_building = element
         try:
             self._convert(element, parent_container, parent_object, parent_element)
         except SpeckleException:

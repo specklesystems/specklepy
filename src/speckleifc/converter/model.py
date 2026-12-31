@@ -80,7 +80,9 @@ def emit_source_unit(ifc_file: file, builder: BundleBuilder) -> None:
 
 
 def emit_placed_elevations(
-    storeys_of: Mapping[int | None, list[tuple[entity_instance, BundleLevel]]],
+    storeys_of: Mapping[
+        entity_instance | None, list[tuple[entity_instance, BundleLevel]]
+    ],
     builder: BundleBuilder,
 ) -> None:
     """``ifc.level.{K}.placedElevation``: the height of a storey in the stored geometry,
@@ -102,28 +104,50 @@ def emit_placed_elevations(
             for storey, level in storeys
             if level.k in heights and storey.Elevation is not None
         ]
-        # Storeys that were never placed: their elevations are the better source.
-        if _all_equal(heights.values()) and not _all_equal(elevations):
+        if _all_equal(heights.values()) and (
+            not _all_equal(elevations)
+            or (
+                not _all_equal([0.0, *elevations])
+                and not _is_offset(max(heights.values()), elevations[0], building)
+            )
+        ):
+            # Storeys that were never placed: their elevations are the better source.
             logger.warning(
-                "The %d storeys of #%s are all placed at one height, although their "
-                "elevations differ",
+                "The %d storeys of %s are all placed at one height, which their "
+                "elevations contradict",
                 len(heights),
-                building,
+                "no building" if building is None else f"#{building.id()}",
             )
             continue
         for k, height in heights.items():
             builder.add_model_property(f"ifc.level.{k}.placedElevation", height, "m")
 
 
-def _placed_height(storey: entity_instance) -> float | None:
-    if storey.ObjectPlacement is None:
-        logger.warning("The storey #%d has no placement", storey.id())
+def _is_offset(
+    height: float, elevation: float, building: entity_instance | None
+) -> bool:
+    """Whether a storey stands above or below its building, as its elevation says.
+
+    Not when the height of the building is unknown: without a row a storey is read as
+    before ENG-12650."""
+    base = None if building is None else _placed_height(building)
+    if base is None or _all_equal([base, height]):
+        return False
+    return (height > base) == (elevation > 0)
+
+
+def _placed_height(product: entity_instance) -> float | None:
+    if product.ObjectPlacement is None:
+        logger.warning("%s #%d has no placement", product.is_a(), product.id())
         return None
     try:
-        return product_placement(storey)[11]
+        return product_placement(product)[11]
     except Exception:
         logger.warning(
-            "Failed to read the placement of storey #%d", storey.id(), exc_info=True
+            "Failed to read the placement of %s #%d",
+            product.is_a(),
+            product.id(),
+            exc_info=True,
         )
         return None
 

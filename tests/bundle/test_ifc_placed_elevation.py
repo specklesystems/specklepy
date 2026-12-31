@@ -148,7 +148,7 @@ def test_a_storey_without_a_placement_has_no_height(tmp_path, caplog):
     storey.ObjectPlacement = None
     levels, _ = _import(f, tmp_path)
     assert levels == [(3.0, None, None)]
-    assert f"storey #{storey.id()} has no placement" in caplog.text
+    assert f"IfcBuildingStorey #{storey.id()} has no placement" in caplog.text
 
 
 def test_a_storey_placed_by_a_loop_has_no_height(tmp_path, caplog):
@@ -159,7 +159,7 @@ def test_a_storey_placed_by_a_loop_has_no_height(tmp_path, caplog):
     building.ObjectPlacement.PlacementRelTo = storey.ObjectPlacement
     levels, _ = _import(f, tmp_path)
     assert levels == [(3.0, None, None)]
-    assert f"Failed to read the placement of storey #{storey.id()}" in caplog.text
+    assert f"placement of IfcBuildingStorey #{storey.id()}" in caplog.text
 
 
 def _add_storeys(f, *storeys: tuple[float | None, float]):
@@ -258,3 +258,54 @@ def test_storeys_beside_an_inner_building_are_not_compared_with_its(tmp_path, ha
         f = ifcopenshell.file.from_string(text)
     levels, _ = _import(f, tmp_path)
     assert levels == [(0.0, None, None), (3.0, 13.0, "m"), (6.0, None, None)]
+
+
+@pytest.mark.parametrize(
+    ("building", "storey", "elevation", "placed"),
+    [
+        pytest.param(0.0, 0.0, 3.0, None, id="left at its building"),
+        pytest.param(100.0, 100.0, 3.0, None, id="left at its raised building"),
+        pytest.param(100.0, 100.0, -3.0, None, id="a basement left at its building"),
+        pytest.param(100.0, 0.0, 3.0, None, id="left at the origin"),
+        pytest.param(0.0, -1.0, 3.0, None, id="left at a site below its building"),
+        pytest.param(100.0, 100.0, 0.0, 100.0, id="the ground floor"),
+        pytest.param(-3.0, 0.0, 3.0, 0.0, id="above its building, at the origin"),
+        pytest.param(3.0, 0.0, -3.0, 0.0, id="below its building, at the origin"),
+        pytest.param(100.0, 103.0, 3.0, 103.0, id="above its building"),
+    ],
+)
+def test_a_single_storey_has_its_height_unless_it_was_never_placed(
+    tmp_path, building, storey, elevation, placed
+):
+    f = _file()
+    _add_building(f, building, elevation, storey_height=storey - building)
+    unit = None if placed is None else "m"
+    assert _import(f, tmp_path) == ([(elevation, placed, unit)], [storey])
+
+
+@pytest.mark.parametrize(("elevation", "placed"), [(0.0, 50.0), (3.0, None)])
+def test_a_single_storey_under_no_building_has_its_height_at_elevation_zero(
+    tmp_path, elevation, placed
+):
+    f = _file(site=50.0)
+    storey = _add_building(f, 50.0, elevation, storey_height=0.0)
+    site = f.by_type("IfcSite")[0]
+    api.run("aggregate.assign_object", f, products=[storey], relating_object=site)
+    unit = None if placed is None else "m"
+    assert _import(f, tmp_path) == ([(elevation, placed, unit)], [50.0])
+
+
+def test_a_single_storey_of_a_building_of_unknown_height_has_no_height(tmp_path):
+    f = _file()
+    _add_building(f, height=0.0, elevation=3.0)
+    f.by_type("IfcBuilding")[0].ObjectPlacement = None
+    levels, _ = _import(f, tmp_path)
+    assert levels == [(3.0, None, None)]
+
+
+def test_storeys_at_one_height_above_their_building_are_not_placed_either(tmp_path):
+    f = _file()
+    _add_building(f, height=10.0, elevation=3.0)
+    _add_storeys(f, (2.0, 5.0), (6.0, 5.0))
+    levels, _ = _import(f, tmp_path)
+    assert levels == [(2.0, None, None), (3.0, 13.0, "m"), (6.0, None, None)]
