@@ -31,7 +31,11 @@ from speckleifc.converter.items import (
     placement_loops,
     product_placement,
 )
-from speckleifc.converter.model import emit_georeferencing, emit_source_unit
+from speckleifc.converter.model import (
+    emit_georeferencing,
+    emit_placed_elevations,
+    emit_source_unit,
+)
 from speckleifc.converter.node import (
     DefinitionManager,
     GroupManager,
@@ -120,6 +124,7 @@ class ImportJob:
 
         self._placements: dict[int, Placement] = {}
         """step id → placement, filled by the geometry pre-pass"""
+        self._current_building: entity_instance | None = None
         self._current_level = None
         self._current_storey_name: str | None = None
         self._current_room: BundleObject | None = None
@@ -186,6 +191,7 @@ class ImportJob:
         relation.emit_hosting(self.ifc_file, self.builder)
         relation.emit_space_boundaries(self.ifc_file, self.builder)
         emit_source_unit(self.ifc_file, self.builder)
+        emit_placed_elevations(self._levels.storeys_of, self.builder)
         emit_georeferencing(self.ifc_file, self.builder)
         self._hints.write_value_types(self.builder)
         self._hints.write_set_names(self.builder)
@@ -483,6 +489,9 @@ class ImportJob:
         parent_object: BundleObject | None,
         parent_element: entity_instance | None,
     ) -> None:
+        previous_building = self._current_building
+        if element.is_a("IfcBuilding"):
+            self._current_building = element
         try:
             self._convert(element, parent_container, parent_object, parent_element)
         except SpeckleException:
@@ -491,6 +500,7 @@ class ImportJob:
             raise SpeckleException(
                 f"Failed to convert {element.is_a()} #{element.id()}"
             ) from ex
+        self._current_building = previous_building
 
     def _convert(
         self,
@@ -527,7 +537,9 @@ class ImportJob:
         previous_room = self._current_room
 
         if element.is_a("IfcBuildingStorey"):
-            self._current_level = self._levels.get_or_add(element)
+            self._current_level = self._levels.get_or_add(
+                element, self._current_building
+            )
             self._current_storey_name = cast(str, element.Name or guid)
 
         if element.is_a("IfcProject") or element.is_a("IfcSpatialStructureElement"):
